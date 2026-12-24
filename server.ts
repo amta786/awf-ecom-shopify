@@ -61,6 +61,8 @@ import { uploadToS3, deleteFromS3, getS3ConfigInfo, uploadProductJsonToS3, listS
 import { GoogleGenAI, Type } from '@google/genai';
 import { AccessToken } from 'livekit-server-sdk';
 
+import { createQuickSyncRouter } from './src/services/quicksync/routes';
+
 // Register payment strategies
 PaymentService.registerGateway('stripe', new StripeGateway());
 PaymentService.registerGateway('razorpay', new RazorpayGateway());
@@ -381,6 +383,9 @@ export async function createExpressApp(options: { attachVite?: boolean } = {}) {
   }
 
   // --- API ROUTES ---
+
+  // QuickSync marketplace synchronisation (admin only)
+  app.use('/api/quicksync', requireRole('admin'), createQuickSyncRouter(broadcastCatalogUpdate));
 
   app.get('/api/health', (_req, res) => {
     res.json({
