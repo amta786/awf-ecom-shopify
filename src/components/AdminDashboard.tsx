@@ -11,10 +11,11 @@ import { updateOrderInSheet, syncProductsToSheet, syncUsersToSheet, getAccessTok
 import { parseJsonOrNull, parseJsonSafe } from '../utils/safeJson';
 import { getFallbackImage, resolveImageUrl } from '../utils/imageFallback';
 import { AdminShippingConsole } from './AdminShippingConsole';
+import { QuickSyncPanel } from './QuickSyncPanel';
 
 export const AdminDashboard: React.FC = () => {
   const { formatPrice, user, showToast } = useApp();
-  const [adminTab, setAdminTab] = useState<'overview' | 'shipping'>('overview');
+  const [adminTab, setAdminTab] = useState<'overview' | 'shipping' | 'quicksync'>('overview');
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
@@ -316,9 +317,23 @@ export const AdminDashboard: React.FC = () => {
           <Truck className="h-4 w-4" />
           Shipping &amp; Fulfillment
         </button>
+        <button
+          type="button"
+          onClick={() => setAdminTab('quicksync')}
+          className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
+            adminTab === 'quicksync'
+              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
+              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Layers className="h-4 w-4" />
+          QuickSync
+        </button>
       </div>
 
-      {adminTab === 'shipping' ? (
+      {adminTab === 'quicksync' ? (
+        <QuickSyncPanel />
+      ) : adminTab === 'shipping' ? (
         <AdminShippingConsole />
       ) : (
         <>
