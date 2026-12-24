@@ -1,14 +1,14 @@
 /**
  * Sync rules:
  *  - AMTA is the master for price and stock.
- *  - Shopify stock is overwritten only if it still equals the quantity QuickSync last saw.
- *    Otherwise (a Shopify sale or manual edit) a conflict is recorded for an admin.
+ *  - A channel's stock is overwritten only if it still equals the quantity QuickSync last saw.
+ *    Otherwise (a sale or manual edit on the channel) a conflict is recorded for an admin.
  *  - Import only creates products whose SKU does not exist in AMTA; it never overwrites.
  */
 import type { Product } from '../../types';
-import type { ShopifyApi, ShopifyVariant } from './shopify';
+import type { ChannelApi, ChannelItem, ChannelRules } from './channel';
 
-export interface Mapping { externalId: string; lastQuantity: number | null }
+export interface Mapping { externalId: string; lastQuantity: number | null; updatedAt?: Date }
 
 export interface SyncStore {
   getMapping(productId: string): Promise<Mapping | null>;
@@ -48,7 +48,8 @@ const skuCounts = (products: Product[]) => {
 export async function pushProducts(
   batch: Product[],
   allProducts: Product[],
-  api: ShopifyApi,
+  api: ChannelApi,
+  rules: ChannelRules,
   store: SyncStore,
   dryRun: boolean
 ): Promise<SyncResult> {
@@ -61,18 +62,27 @@ export async function pushProducts(
       if (!sku) throw new Error('product has no SKU');
       if ((counts.get(sku) || 0) > 1) throw new Error(`SKU ${sku} is used by more than one AMTA product`);
 
-      const { price, compareAtPrice } = sellingPrice(p);
+      const own = sellingPrice(p);
+      const rate = rules.priceRate;
+      const price = rate === null ? null : rules.roundPrice(own.price * rate);
+      const compareAtPrice =
+        rules.compareAt && rate !== null && own.compareAtPrice !== null ? rules.roundPrice(own.compareAtPrice * rate) : null;
       const quantity = Math.max(0, Math.round(Number(p.stock) || 0));
       const mapping = await store.getMapping(p.id);
 
-      let variant: ShopifyVariant | null = mapping ? await api.getVariant(mapping.externalId) : null;
+      let variant: ChannelItem | null = mapping ? await api.getItem(mapping.externalId) : null;
       if (!variant) {
         const matches = await api.findBySku(sku);
-        if (matches.length > 1) throw new Error(`SKU ${sku} matches several Shopify variants`);
+        if (matches.length > 1) throw new Error(`SKU ${sku} matches several listings`);
         variant = matches[0] || null;
       }
 
       if (!variant) {
+        if (!api.createProduct) {
+          result.changes.push(`${sku}: skipped, not listed yet (create it in the seller portal)`);
+          continue;
+        }
+        if (price === null) throw new Error('price rate is not configured');
         result.changes.push(`${sku}: create draft product (price ${price}, stock ${quantity})`);
         if (!dryRun) {
           const created = await api.createProduct({
@@ -87,18 +97,22 @@ export async function pushProducts(
             quantity,
             imageUrls: (p.images || []).filter((u) => u.startsWith('https://')).slice(0, 5),
           });
-          await store.saveMapping(p.id, created.variantId, quantity);
+          await store.saveMapping(p.id, created.id, quantity);
         }
         result.processed++;
         continue;
       }
 
-      if (money(variant.price) !== price || (variant.compareAtPrice ?? null) !== compareAtPrice) {
+      if (price === null) {
+        result.changes.push(`${sku}: price not sent (no price rate configured)`);
+      } else if (money(variant.price) !== price || (rules.compareAt && variant.compareAtPrice !== compareAtPrice)) {
         result.changes.push(`${sku}: price ${variant.price} -> ${price}`);
         if (!dryRun) await api.updatePrice(variant, price, compareAtPrice);
       }
 
-      if (variant.available === null) throw new Error(`SKU ${sku} is not stocked at the sync location`);
+      if (variant.available === null) {
+        throw new Error(`SKU ${sku}: stock is not managed by you at the sync location, so it was not changed`);
+      }
       const baseline = mapping?.externalId === variant.id ? mapping.lastQuantity : null;
 
       if (variant.available === quantity) {
@@ -112,8 +126,11 @@ export async function pushProducts(
           await api.setAvailable(variant, quantity, variant.available);
           await store.saveMapping(p.id, variant.id, quantity);
         }
+      } else if (rules.delayedWrites && mapping?.updatedAt && Date.now() - mapping.updatedAt.getTime() < 30 * 60_000) {
+        // Could be our own write still processing. Do nothing now; a real difference shows up later.
+        result.changes.push(`${sku}: stock not checked, recently synced (retry after 30 minutes)`);
       } else {
-        result.changes.push(`${sku}: CONFLICT stock AMTA ${quantity} vs Shopify ${variant.available}`);
+        result.changes.push(`${sku}: CONFLICT stock AMTA ${quantity} vs channel ${variant.available}`);
         if (!dryRun) {
           await store.saveMapping(p.id, variant.id, baseline);
           await store.openConflict(p.id, sku, quantity, variant.available);
@@ -129,7 +146,8 @@ export async function pushProducts(
 }
 
 export async function importProducts(
-  variants: ShopifyVariant[],
+  items: ChannelItem[],
+  channel: { label: string; priceRate: number | null },
   allProducts: Product[],
   create: (product: Omit<Product, 'id' | 'createdAt'>) => Promise<Product>,
   store: SyncStore,
@@ -138,18 +156,22 @@ export async function importProducts(
   const result = emptyResult();
   const known = new Set(skuCounts(allProducts).keys());
 
-  for (const v of variants) {
+  const { label, priceRate } = channel;
+  if (priceRate === null) throw new Error(`Set the ${label} price rate before importing, so prices convert correctly`);
+
+  for (const v of items) {
     if (!v.sku || known.has(v.sku) || v.status !== 'ACTIVE') continue;
     known.add(v.sku);
     try {
       const stock = Math.max(0, v.available ?? 0);
-      result.changes.push(`${v.sku}: import "${v.title}" from Shopify (price ${v.price}, stock ${stock})`);
+      const price = money(v.price / priceRate);
+      result.changes.push(`${v.sku}: import "${v.title}" from ${label} (price ${price}, stock ${stock})`);
       if (!dryRun) {
         const created = await create({
           name: v.title,
-          description: v.description || 'Imported from Shopify.',
+          description: v.description || `Imported from ${label}.`,
           images: v.imageUrl ? [v.imageUrl] : [],
-          price: v.price,
+          price,
           discount: 0,
           category: v.productType || 'Imported',
           brand: v.vendor || 'Unbranded',
@@ -157,7 +179,7 @@ export async function importProducts(
           stock,
           rating: 0,
           reviewsCount: 0,
-          tags: ['shopify'],
+          tags: [label.toLowerCase()],
           specifications: {},
           variants: [],
           shippingInfo: { weight: 0, dimensions: '', estimatedDays: '', returnPolicy: '', cost: 0 },

@@ -1,45 +1,12 @@
 /** Minimal Shopify Admin GraphQL client for QuickSync. Server-side only. */
 import crypto from 'crypto';
+import type { ChannelApi, ChannelItem } from './channel';
 
 const API_VERSION = () => process.env.SHOPIFY_API_VERSION || '2026-10';
 
-export interface ShopifyVariant {
-  id: string;
-  sku: string;
-  price: number;
-  compareAtPrice: number | null;
+export interface ShopifyVariant extends ChannelItem {
   productId: string;
-  title: string;
-  description: string;
-  status: string;
-  vendor: string;
-  productType: string;
-  imageUrl: string | null;
   inventoryItemId: string;
-  /** null when the item is not stocked at the sync location */
-  available: number | null;
-}
-
-export interface NewShopifyProduct {
-  handle: string;
-  title: string;
-  description: string;
-  vendor: string;
-  productType: string;
-  sku: string;
-  price: number;
-  compareAtPrice: number | null;
-  quantity: number;
-  imageUrls: string[];
-}
-
-export interface ShopifyApi {
-  findBySku(sku: string): Promise<ShopifyVariant[]>;
-  getVariant(id: string): Promise<ShopifyVariant | null>;
-  listVariants(cursor?: string): Promise<{ items: ShopifyVariant[]; nextCursor: string | null }>;
-  createProduct(p: NewShopifyProduct): Promise<{ variantId: string }>;
-  updatePrice(v: ShopifyVariant, price: number, compareAtPrice: number | null): Promise<void>;
-  setAvailable(v: ShopifyVariant, quantity: number, expected: number): Promise<void>;
 }
 
 export function shopifyConfig() {
@@ -149,7 +116,7 @@ function toVariant(n: any): ShopifyVariant {
   };
 }
 
-export const shopifyApi: ShopifyApi = {
+export const shopifyApi: ChannelApi = {
   async findBySku(sku) {
     const escaped = sku.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     const data = await gql(
@@ -159,7 +126,7 @@ export const shopifyApi: ShopifyApi = {
     return data.productVariants.nodes.map(toVariant).filter((v: ShopifyVariant) => v.sku === sku);
   },
 
-  async getVariant(id) {
+  async getItem(id) {
     const data = await gql(
       `query($id: ID!, $locationId: ID!) { productVariant(id: $id) { ${VARIANT_FIELDS} } }`,
       { id, locationId: await locationId() }
@@ -167,7 +134,7 @@ export const shopifyApi: ShopifyApi = {
     return data.productVariant ? toVariant(data.productVariant) : null;
   },
 
-  async listVariants(cursor) {
+  async list(cursor) {
     const data = await gql(
       `query($after: String, $locationId: ID!) { productVariants(first: 20, after: $after) {
          nodes { ${VARIANT_FIELDS} } pageInfo { hasNextPage endCursor } } }`,
@@ -206,10 +173,11 @@ export const shopifyApi: ShopifyApi = {
       }
     );
     assertNoUserErrors(data.productSet.userErrors);
-    return { variantId: data.productSet.product.variants.nodes[0].id };
+    return { id: data.productSet.product.variants.nodes[0].id };
   },
 
-  async updatePrice(v, price, compareAtPrice) {
+  async updatePrice(item, price, compareAtPrice) {
+    const v = item as ShopifyVariant;
     const data = await gql(
       `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
          productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { message } } }`,
@@ -218,7 +186,8 @@ export const shopifyApi: ShopifyApi = {
     assertNoUserErrors(data.productVariantsBulkUpdate.userErrors);
   },
 
-  async setAvailable(v, quantity, expected) {
+  async setAvailable(item, quantity, expected) {
+    const v = item as ShopifyVariant;
     const data = await gql(
       `mutation($input: InventorySetQuantitiesInput!, $key: String!) {
          inventorySetQuantities(input: $input) @idempotent(key: $key) { userErrors { message } } }`,

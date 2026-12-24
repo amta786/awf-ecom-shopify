@@ -5,7 +5,8 @@ import { poolProxy, getActiveDatabaseInfo } from '../../db/index';
 import { DatasheetService } from '../datasheet.service';
 import type { Product } from '../../types';
 import { QUICKSYNC_SCHEMA } from './schema';
-import { shopifyApi, shopifyConfig } from './shopify';
+import type { Platform } from './channel';
+import { channels } from './registry';
 import { pushProducts, importProducts, emptyResult, SyncResult, SyncStore } from './sync';
 
 const BATCH = 5; // small enough to finish inside the 30s serverless limit
@@ -21,24 +22,26 @@ function ensureSchema() {
   return schemaReady;
 }
 
-async function connectionId(): Promise<string> {
-  const { domain } = shopifyConfig();
-  const id = `shopify:${domain}`;
+async function connectionId(platform: Platform): Promise<string> {
+  const { account } = channels[platform].config();
+  const id = `${platform}:${account}`;
   await query(
-    `INSERT INTO qs_connections(id, platform, display_name) VALUES($1, 'shopify', $2) ON CONFLICT (id) DO NOTHING`,
-    [id, domain]
+    `INSERT INTO qs_connections(id, platform, display_name) VALUES($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
+    [id, platform, account]
   );
   return id;
 }
+
+const isPlatform = (v: string): v is Platform => Object.prototype.hasOwnProperty.call(channels, v);
 
 function makeStore(connection: string): SyncStore {
   return {
     async getMapping(productId) {
       const r = await query(
-        'SELECT external_id, last_quantity FROM qs_entity_mappings WHERE connection_id=$1 AND internal_id=$2',
+        'SELECT external_id, last_quantity, updated_at FROM qs_entity_mappings WHERE connection_id=$1 AND internal_id=$2',
         [connection, productId]
       );
-      return r.rows[0] ? { externalId: r.rows[0].external_id, lastQuantity: r.rows[0].last_quantity } : null;
+      return r.rows[0] ? { externalId: r.rows[0].external_id, lastQuantity: r.rows[0].last_quantity, updatedAt: new Date(r.rows[0].updated_at) } : null;
     },
     async saveMapping(productId, externalId, lastQuantity) {
       await query(
@@ -85,8 +88,15 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
   const router = express.Router();
 
   router.get('/status', (_req, res) => {
-    const c = shopifyConfig();
-    res.json({ shopify: { configured: c.configured, domain: c.configured ? c.domain : null } });
+    res.json(
+      Object.entries(channels).map(([platform, c]) => ({
+        platform,
+        label: c.label,
+        configured: c.config().configured,
+        canCreate: Boolean(c.api.createProduct),
+        pricesEnabled: c.rules().priceRate !== null,
+      }))
+    );
   });
 
   router.use(async (_req, res, next) => {
@@ -106,28 +116,32 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
   });
 
   /** Runs one batch. The client repeats with `next` until it is null. */
-  router.post('/shopify/sync', async (req: any, res) => {
+  router.post('/:platform/sync', async (req: any, res) => {
+    const platform = req.params.platform;
+    if (!isPlatform(platform)) return res.status(404).json({ message: 'Unknown platform' });
+    const channel = channels[platform];
     const { direction, cursor, dryRun = true } = req.body || {};
     if (direction !== 'push' && direction !== 'import') {
       return res.status(400).json({ message: 'direction must be "push" or "import"' });
     }
-    if (!shopifyConfig().configured) {
-      return res.status(409).json({ message: 'Shopify credentials are not configured on the server.' });
+    if (!channel.config().configured) {
+      return res.status(409).json({ message: `${channel.label} credentials are not configured on the server.` });
     }
     try {
-      const store = makeStore(await connectionId());
+      const store = makeStore(await connectionId(platform));
       const products = await loadProducts();
       let result: SyncResult = emptyResult();
       let next: string | null = null;
 
       if (direction === 'push') {
         const offset = Math.max(0, Number(cursor) || 0);
-        result = await pushProducts(products.slice(offset, offset + BATCH), products, shopifyApi, store, dryRun !== false);
+        result = await pushProducts(products.slice(offset, offset + BATCH), products, channel.api, channel.rules(), store, dryRun !== false);
         if (offset + BATCH < products.length) next = String(offset + BATCH);
       } else {
-        const page = await shopifyApi.listVariants(typeof cursor === 'string' ? cursor : undefined);
+        const page = await channel.api.list(typeof cursor === 'string' ? cursor : undefined);
         result = await importProducts(
           page.items,
+          { label: channel.label, priceRate: channel.rules().priceRate },
           products,
           async (data) => {
             const created = (await DatasheetService.createRecordAsync('products', data)) as Product;
@@ -144,9 +158,10 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
       if (dryRun === false) {
         await query(
           `INSERT INTO qs_sync_jobs(id, platform, direction, status, processed_items, failed_items, error_summary, requested_by)
-           VALUES($1,'shopify',$2,$3,$4,$5,$6,$7)`,
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
           [
             crypto.randomUUID(),
+            platform,
             direction,
             result.failed ? (result.processed ? 'partial' : 'failed') : 'succeeded',
             result.processed,
@@ -181,9 +196,11 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
       if (!conflict) return res.status(404).json({ message: 'Open conflict not found' });
 
       // Read Shopify again: the number stored with the conflict may be out of date.
+      const platform = String(conflict.connection_id).split(':')[0];
+      if (!isPlatform(platform)) return res.status(409).json({ message: 'Unknown platform' });
       const mapping = await makeStore(conflict.connection_id).getMapping(conflict.internal_id);
-      const live = mapping ? (await shopifyApi.getVariant(mapping.externalId))?.available : null;
-      if (live == null) return res.status(409).json({ message: 'Could not read current Shopify stock' });
+      const live = mapping ? (await channels[platform].api.getItem(mapping.externalId))?.available : null;
+      if (live == null) return res.status(409).json({ message: 'Could not read current channel stock' });
 
       if (resolution === 'accept_external') {
         await DatasheetService.syncProductsFromPostgreSQLIfNeeded(0, true);
