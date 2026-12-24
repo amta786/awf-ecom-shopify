@@ -1,0 +1,10 @@
+pincode,city,district,state,region,zone_code,is_metro,is_remote,active
+500001,Hyderabad,Hyderabad,Telangana,South,LOCAL,true,false,true
+500081,Hyderabad,Rangareddy,Telangana,South,LOCAL,true,false,true
+506001,Warangal,Warangal,Telangana,South,REGIONAL,false,false,true
+110001,New Delhi,Central Delhi,Delhi,North,METRO,true,false,true
+400001,Mumbai,Mumbai,Maharashtra,West,METRO,true,false,true
+560001,Bengaluru,Bengaluru Urban,Karnataka,South,METRO,true,false,true
+302001,Jaipur,Jaipur,Rajasthan,North,NATIONAL,false,false,true
+781001,Guwahati,Kamrup Metropolitan,Assam,North-East,NORTHEAST,false,true,true
+194101,Leh,Leh,Ladakh,North,JK_LADAKH,false,true,true

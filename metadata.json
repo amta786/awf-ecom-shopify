@@ -1,0 +1,6 @@
+{
+  "name": "AWF Store",
+  "description": "A full-featured, modular e-commerce platform featuring NVIDIA Vultr GPU Inference AI, admin & seller dashboards, cart & wishlist, custom coupon engine, live streaming, and a PostgreSQL database storage system.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

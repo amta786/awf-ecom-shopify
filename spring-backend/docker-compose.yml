@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: awf-postgres
+    environment:
+      POSTGRES_DB: awf_shipping
+      POSTGRES_USER: awf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-awf_local_dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U awf -d awf_shipping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: awf-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  awf-springpost:
+    build:
+      context: .
+      dockerfile: Dockerfile.vercel
+    container_name: awf-springpost
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/awf_shipping
+      SPRING_DATASOURCE_USERNAME: awf
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-awf_local_dev}
+      SPRING_BACKEND_API_KEY: ${SPRING_BACKEND_API_KEY:-change-me-in-production}
+      SHIPPING_ENCRYPTION_KEY: ${SHIPPING_ENCRYPTION_KEY:-change-me-32-byte-secret-key}
+      SHIPPING_WEBHOOK_SECRET: ${SHIPPING_WEBHOOK_SECRET:-change-me-webhook-hmac}
+      SPRING_CACHE_TYPE: redis
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      JPA_DDL_AUTO: validate
+
+volumes:
+  postgres_data:
