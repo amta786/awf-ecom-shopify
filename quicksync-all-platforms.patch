@@ -1,0 +1,2270 @@
+From 3afe72eddc05c5389fbaa875fee9fa09983cf4af Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 12:00:45 +0000
+Subject: [PATCH 1/2] feat: add QuickSync with Shopify product, price and stock
+ sync
+
+Adapts the AMTA Shop QuickSync package to this repo's Express server,
+PostgreSQL pool, admin role guard and admin dashboard.
+
+- Push AMTA products/price/stock to Shopify (matched by SKU)
+- Import new Shopify products
+- Record a conflict instead of overwriting stock changed on Shopify
+- Preview (dry run) before writing
+
+Orders and WooCommerce/Amazon/Flipkart are not implemented.
+Not tested against a real Shopify store.
+---
+ .env.example                        |  11 ++
+ docs/QUICKSYNC.md                   |  28 ++++
+ package.json                        |   1 +
+ server.ts                           |   5 +
+ src/components/AdminDashboard.tsx   |  19 ++-
+ src/components/QuickSyncPanel.tsx   | 117 ++++++++++++++
+ src/services/quicksync/routes.ts    | 214 ++++++++++++++++++++++++
+ src/services/quicksync/schema.ts    |  43 +++++
+ src/services/quicksync/shopify.ts   | 243 ++++++++++++++++++++++++++++
+ src/services/quicksync/sync.test.ts |  89 ++++++++++
+ src/services/quicksync/sync.ts      | 175 ++++++++++++++++++++
+ 11 files changed, 943 insertions(+), 2 deletions(-)
+ create mode 100644 docs/QUICKSYNC.md
+ create mode 100644 src/components/QuickSyncPanel.tsx
+ create mode 100644 src/services/quicksync/routes.ts
+ create mode 100644 src/services/quicksync/schema.ts
+ create mode 100644 src/services/quicksync/shopify.ts
+ create mode 100644 src/services/quicksync/sync.test.ts
+ create mode 100644 src/services/quicksync/sync.ts
+
+diff --git a/.env.example b/.env.example
+index 97798c7..529c5de 100644
+--- a/.env.example
++++ b/.env.example
+@@ -85,3 +85,14 @@ SESSION_SECRET=""
+ SHIPPING_WEBHOOK_SECRET=""
+ SHIPPING_ENCRYPTION_KEY=""
+ 
++
++# QuickSync: Shopify (server-side only; never prefix with VITE_)
++# Scopes: read_products, write_products, read_inventory, write_inventory, read_locations
++SHOPIFY_STORE_DOMAIN=
++# Either a Dev Dashboard app's credentials...
++SHOPIFY_CLIENT_ID=
++SHOPIFY_CLIENT_SECRET=
++# ...or an existing custom app's Admin API access token
++SHOPIFY_ACCESS_TOKEN=
++# Required only if the store has more than one location
++SHOPIFY_LOCATION_ID=
+diff --git a/docs/QUICKSYNC.md b/docs/QUICKSYNC.md
+new file mode 100644
+index 0000000..c7d4482
+--- /dev/null
++++ b/docs/QUICKSYNC.md
+@@ -0,0 +1,28 @@
++# QuickSync
++
++Admin dashboard → QuickSync. API under `/api/quicksync` (admin role required). Needs PostgreSQL.
++
++## Status
++
++| Platform | State |
++| --- | --- |
++| Shopify | Product create, price and stock push; import of new products. Not yet tested against a real store. |
++| WooCommerce, Amazon, Flipkart | Not implemented. |
++| Orders (all platforms) | Not implemented. |
++
++## Setup
++1. Create an app for your store with the scopes listed in `.env.example`.
++2. Set the `SHOPIFY_*` variables (locally in `.env`, or in Vercel project settings) and redeploy.
++3. Test on a Shopify development store first. Use **Preview** before any real sync.
++
++## Rules
++- AMTA is the master for price and stock. Products are matched by SKU.
++- New Shopify products are created as drafts.
++- Stock is overwritten only if Shopify still has the quantity QuickSync last saw; otherwise a conflict is raised.
++- Import adds active Shopify variants whose SKU is unknown to AMTA, one product per variant. It never overwrites.
++- Prices are copied as numbers, with no currency conversion.
++
++## Limits
++- Shopify sales do not reduce AMTA stock until you resolve the conflict ("Use Shopify"). AMTA sales reach
++  Shopify only when you run a push. Until order sync and automation exist, items can be oversold.
++- Sync is manual. Keep the browser tab open until it finishes (batches of 5 products).
+diff --git a/package.json b/package.json
+index bc85824..26fb773 100644
+--- a/package.json
++++ b/package.json
+@@ -12,6 +12,7 @@
+     "start": "node dist/server.cjs",
+     "clean": "rm -rf dist server.js",
+     "lint": "tsc --noEmit",
++    "test": "tsx --test src/services/quicksync/sync.test.ts",
+     "cap:sync": "npx vite build && npx cap sync android",
+     "android:build": "npm run cap:sync && cd android && ./gradlew assembleDebug"
+   },
+diff --git a/server.ts b/server.ts
+index d76c074..c6a5d08 100644
+--- a/server.ts
++++ b/server.ts
+@@ -61,6 +61,8 @@ import { uploadToS3, deleteFromS3, getS3ConfigInfo, uploadProductJsonToS3, listS
+ import { GoogleGenAI, Type } from '@google/genai';
+ import { AccessToken } from 'livekit-server-sdk';
+ 
++import { createQuickSyncRouter } from './src/services/quicksync/routes';
++
+ // Register payment strategies
+ PaymentService.registerGateway('stripe', new StripeGateway());
+ PaymentService.registerGateway('razorpay', new RazorpayGateway());
+@@ -382,6 +384,9 @@ export async function createExpressApp(options: { attachVite?: boolean } = {}) {
+ 
+   // --- API ROUTES ---
+ 
++  // QuickSync marketplace synchronisation (admin only)
++  app.use('/api/quicksync', requireRole('admin'), createQuickSyncRouter(broadcastCatalogUpdate));
++
+   app.get('/api/health', (_req, res) => {
+     res.json({
+       ok: true,
+diff --git a/src/components/AdminDashboard.tsx b/src/components/AdminDashboard.tsx
+index ef8ae57..d435cc9 100644
+--- a/src/components/AdminDashboard.tsx
++++ b/src/components/AdminDashboard.tsx
+@@ -11,10 +11,11 @@ import { updateOrderInSheet, syncProductsToSheet, syncUsersToSheet, getAccessTok
+ import { parseJsonOrNull, parseJsonSafe } from '../utils/safeJson';
+ import { getFallbackImage, resolveImageUrl } from '../utils/imageFallback';
+ import { AdminShippingConsole } from './AdminShippingConsole';
++import { QuickSyncPanel } from './QuickSyncPanel';
+ 
+ export const AdminDashboard: React.FC = () => {
+   const { formatPrice, user, showToast } = useApp();
+-  const [adminTab, setAdminTab] = useState<'overview' | 'shipping'>('overview');
++  const [adminTab, setAdminTab] = useState<'overview' | 'shipping' | 'quicksync'>('overview');
+   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+   const [users, setUsers] = useState<User[]>([]);
+   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+@@ -316,9 +317,23 @@ export const AdminDashboard: React.FC = () => {
+           <Truck className="h-4 w-4" />
+           Shipping &amp; Fulfillment
+         </button>
++        <button
++          type="button"
++          onClick={() => setAdminTab('quicksync')}
++          className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
++            adminTab === 'quicksync'
++              ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-950'
++              : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
++          }`}
++        >
++          <Layers className="h-4 w-4" />
++          QuickSync
++        </button>
+       </div>
+ 
+-      {adminTab === 'shipping' ? (
++      {adminTab === 'quicksync' ? (
++        <QuickSyncPanel />
++      ) : adminTab === 'shipping' ? (
+         <AdminShippingConsole />
+       ) : (
+         <>
+diff --git a/src/components/QuickSyncPanel.tsx b/src/components/QuickSyncPanel.tsx
+new file mode 100644
+index 0000000..56ed3ef
+--- /dev/null
++++ b/src/components/QuickSyncPanel.tsx
+@@ -0,0 +1,117 @@
++import React, { useCallback, useEffect, useState } from 'react';
++import { parseJsonSafe } from '../utils/safeJson';
++
++interface Conflict { id: string; sku: string; internal_value: number; external_value: number }
++interface Job { id: string; direction: string; status: string; processed_items: number; failed_items: number; created_at: string }
++
++const button = 'px-4 py-2 rounded-lg text-xs font-bold border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 disabled:opacity-50 cursor-pointer';
++const card = 'p-5 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-100 dark:border-neutral-800 space-y-3 text-xs text-neutral-700 dark:text-neutral-300';
++
++async function api<T>(path: string, body?: unknown): Promise<T> {
++  const res = await fetch(`/api/quicksync${path}`, body
++    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
++    : undefined);
++  const data = await parseJsonSafe<any>(res, {});
++  if (!res.ok) throw new Error(data?.message || `Request failed (${res.status})`);
++  return data as T;
++}
++
++export function QuickSyncPanel() {
++  const [domain, setDomain] = useState<string | null>(null);
++  const [busy, setBusy] = useState('');
++  const [message, setMessage] = useState('');
++  const [log, setLog] = useState<string[]>([]);
++  const [conflicts, setConflicts] = useState<Conflict[]>([]);
++  const [jobs, setJobs] = useState<Job[]>([]);
++
++  const refresh = useCallback(async () => {
++    try {
++      const status = await api<{ shopify: { domain: string | null } }>('/status');
++      setDomain(status.shopify.domain);
++      setConflicts(await api<Conflict[]>('/conflicts'));
++      setJobs(await api<Job[]>('/jobs'));
++    } catch (e: any) {
++      setMessage(e.message);
++    }
++  }, []);
++
++  useEffect(() => { void refresh(); }, [refresh]);
++
++  const run = async (direction: 'push' | 'import', dryRun: boolean) => {
++    if (!dryRun && !window.confirm(direction === 'push'
++      ? 'Write AMTA prices and stock to Shopify?'
++      : 'Add new Shopify products to the live AMTA catalog?')) return;
++    setBusy(`${direction}-${dryRun}`);
++    setMessage('');
++    setLog([]);
++    try {
++      let cursor: string | null = null;
++      let failed = 0;
++      do {
++        const r: { changes: string[]; errors: string[]; failed: number; next: string | null } =
++          await api('/shopify/sync', { direction, dryRun, cursor });
++        setLog((prev) => [...prev, ...r.changes, ...r.errors.map((x) => `ERROR ${x}`)]);
++        failed += r.failed;
++        cursor = r.next;
++      } while (cursor);
++      setMessage(`${dryRun ? 'Preview' : 'Sync'} finished${failed ? ` with ${failed} error(s)` : ''}.`);
++    } catch (e: any) {
++      setMessage(e.message);
++    } finally {
++      setBusy('');
++      void refresh();
++    }
++  };
++
++  const resolve = async (id: string, resolution: 'keep_internal' | 'accept_external') => {
++    try {
++      await api(`/conflicts/${id}/resolve`, { resolution });
++      setMessage(resolution === 'keep_internal' ? 'Run the push again to apply AMTA stock.' : 'AMTA stock updated.');
++    } catch (e: any) {
++      setMessage(e.message);
++    }
++    void refresh();
++  };
++
++  return (
++    <div className="space-y-4">
++      <div className={card}>
++        <h3 className="text-sm font-black text-neutral-900 dark:text-white">QuickSync: Shopify</h3>
++        <p>{domain ? `Store: ${domain}` : 'Not configured. Set the SHOPIFY_* variables on the server (see docs/QUICKSYNC.md).'}</p>
++        {(['push', 'import'] as const).map((d) => (
++          <div key={d} className="flex flex-wrap items-center gap-2">
++            <span className="w-32 font-bold">{d === 'push' ? 'AMTA → Shopify' : 'Shopify → AMTA'}</span>
++            <button type="button" className={button} disabled={!domain || !!busy} onClick={() => void run(d, true)}>Preview</button>
++            <button type="button" className={button} disabled={!domain || !!busy} onClick={() => void run(d, false)}>
++              {busy === `${d}-false` ? 'Syncing…' : d === 'push' ? 'Push products, price, stock' : 'Import new products'}
++            </button>
++          </div>
++        ))}
++        {message && <p className="font-bold">{message}</p>}
++        {log.length > 0 && <pre className="max-h-64 overflow-auto whitespace-pre-wrap font-mono">{log.join('\n')}</pre>}
++      </div>
++
++      {conflicts.length > 0 && (
++        <div className={card}>
++          <h3 className="text-sm font-black">Stock conflicts</h3>
++          {conflicts.map((c) => (
++            <div key={c.id} className="flex flex-wrap items-center gap-2">
++              <span>{c.sku}: AMTA {c.internal_value}, Shopify {c.external_value}</span>
++              <button type="button" className={button} onClick={() => void resolve(c.id, 'keep_internal')}>Keep AMTA</button>
++              <button type="button" className={button} onClick={() => void resolve(c.id, 'accept_external')}>Use Shopify</button>
++            </div>
++          ))}
++        </div>
++      )}
++
++      {jobs.length > 0 && (
++        <div className={card}>
++          <h3 className="text-sm font-black">Recent batches</h3>
++          {jobs.map((j) => (
++            <p key={j.id}>{new Date(j.created_at).toLocaleString()}: {j.direction}, {j.status}, {j.processed_items} ok / {j.failed_items} failed</p>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/src/services/quicksync/routes.ts b/src/services/quicksync/routes.ts
+new file mode 100644
+index 0000000..b95f7bb
+--- /dev/null
++++ b/src/services/quicksync/routes.ts
+@@ -0,0 +1,214 @@
++/** Mounted at /api/quicksync behind the app's admin-role guard. */
++import crypto from 'crypto';
++import express from 'express';
++import { poolProxy, getActiveDatabaseInfo } from '../../db/index';
++import { DatasheetService } from '../datasheet.service';
++import type { Product } from '../../types';
++import { QUICKSYNC_SCHEMA } from './schema';
++import { shopifyApi, shopifyConfig } from './shopify';
++import { pushProducts, importProducts, emptyResult, SyncResult, SyncStore } from './sync';
++
++const BATCH = 5; // small enough to finish inside the 30s serverless limit
++
++const query = (sql: string, params: unknown[] = []) => (poolProxy as any).query(sql, params);
++
++let schemaReady: Promise<unknown> | null = null;
++function ensureSchema() {
++  schemaReady ??= query(QUICKSYNC_SCHEMA).catch((err: unknown) => {
++    schemaReady = null;
++    throw err;
++  });
++  return schemaReady;
++}
++
++async function connectionId(): Promise<string> {
++  const { domain } = shopifyConfig();
++  const id = `shopify:${domain}`;
++  await query(
++    `INSERT INTO qs_connections(id, platform, display_name) VALUES($1, 'shopify', $2) ON CONFLICT (id) DO NOTHING`,
++    [id, domain]
++  );
++  return id;
++}
++
++function makeStore(connection: string): SyncStore {
++  return {
++    async getMapping(productId) {
++      const r = await query(
++        'SELECT external_id, last_quantity FROM qs_entity_mappings WHERE connection_id=$1 AND internal_id=$2',
++        [connection, productId]
++      );
++      return r.rows[0] ? { externalId: r.rows[0].external_id, lastQuantity: r.rows[0].last_quantity } : null;
++    },
++    async saveMapping(productId, externalId, lastQuantity) {
++      await query(
++        `INSERT INTO qs_entity_mappings(connection_id, internal_id, external_id, last_quantity)
++         VALUES($1,$2,$3,$4)
++         ON CONFLICT (connection_id, internal_id)
++         DO UPDATE SET external_id=$3, last_quantity=$4, updated_at=now()`,
++        [connection, productId, externalId, lastQuantity]
++      );
++    },
++    async closeConflict(productId) {
++      await query(
++        `UPDATE qs_sync_conflicts SET status='resolved', resolution='values_matched', resolved_at=now()
++         WHERE connection_id=$1 AND internal_id=$2 AND status='open'`,
++        [connection, productId]
++      );
++    },
++    async openConflict(productId, sku, internal, external) {
++      await query(
++        `INSERT INTO qs_sync_conflicts(id, connection_id, internal_id, sku, internal_value, external_value)
++         VALUES($1,$2,$3,$4,$5,$6)
++         ON CONFLICT (connection_id, internal_id) WHERE status = 'open'
++         DO UPDATE SET internal_value=$5, external_value=$6`,
++        [crypto.randomUUID(), connection, productId, sku, internal, external]
++      );
++    },
++  };
++}
++
++async function loadProducts(): Promise<Product[]> {
++  await DatasheetService.syncProductsFromPostgreSQLIfNeeded(0, true);
++  const { items } = DatasheetService.listRecords('products', undefined, undefined, 1, Number.MAX_SAFE_INTEGER);
++  return [...(items as Product[])].sort((a, b) => a.id.localeCompare(b.id));
++}
++
++function assertWritten() {
++  const status = DatasheetService.getLastWriteStatus();
++  if (!status.synced && getActiveDatabaseInfo().isPrimaryConfigured) {
++    throw new Error(status.error || 'Database write failed');
++  }
++}
++
++export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'stock-updated', id: string) => void) {
++  const router = express.Router();
++
++  router.get('/status', (_req, res) => {
++    const c = shopifyConfig();
++    res.json({ shopify: { configured: c.configured, domain: c.configured ? c.domain : null } });
++  });
++
++  router.use(async (_req, res, next) => {
++    // Sync state must be durable; refuse to run without PostgreSQL.
++    try {
++      await ensureSchema();
++      next();
++    } catch (err: any) {
++      console.error('[QuickSync] schema error:', err?.message || err);
++      res.status(503).json({ message: 'QuickSync needs a working PostgreSQL connection.' });
++    }
++  });
++
++  router.get('/jobs', async (_req, res) => {
++    const r = await query('SELECT * FROM qs_sync_jobs ORDER BY created_at DESC LIMIT 20').catch(() => null);
++    r ? res.json(r.rows) : res.status(503).json({ message: 'Could not load sync history' });
++  });
++
++  /** Runs one batch. The client repeats with `next` until it is null. */
++  router.post('/shopify/sync', async (req: any, res) => {
++    const { direction, cursor, dryRun = true } = req.body || {};
++    if (direction !== 'push' && direction !== 'import') {
++      return res.status(400).json({ message: 'direction must be "push" or "import"' });
++    }
++    if (!shopifyConfig().configured) {
++      return res.status(409).json({ message: 'Shopify credentials are not configured on the server.' });
++    }
++    try {
++      const store = makeStore(await connectionId());
++      const products = await loadProducts();
++      let result: SyncResult = emptyResult();
++      let next: string | null = null;
++
++      if (direction === 'push') {
++        const offset = Math.max(0, Number(cursor) || 0);
++        result = await pushProducts(products.slice(offset, offset + BATCH), products, shopifyApi, store, dryRun !== false);
++        if (offset + BATCH < products.length) next = String(offset + BATCH);
++      } else {
++        const page = await shopifyApi.listVariants(typeof cursor === 'string' ? cursor : undefined);
++        result = await importProducts(
++          page.items,
++          products,
++          async (data) => {
++            const created = (await DatasheetService.createRecordAsync('products', data)) as Product;
++            assertWritten();
++            onCatalogChange('created', created.id);
++            return created;
++          },
++          store,
++          dryRun !== false
++        );
++        next = page.nextCursor;
++      }
++
++      if (dryRun === false) {
++        await query(
++          `INSERT INTO qs_sync_jobs(id, platform, direction, status, processed_items, failed_items, error_summary, requested_by)
++           VALUES($1,'shopify',$2,$3,$4,$5,$6,$7)`,
++          [
++            crypto.randomUUID(),
++            direction,
++            result.failed ? (result.processed ? 'partial' : 'failed') : 'succeeded',
++            result.processed,
++            result.failed,
++            result.errors.join('\n').slice(0, 2000) || null,
++            req.authUser?.sub || null,
++          ]
++        );
++      }
++      res.json({ ...result, next });
++    } catch (err: any) {
++      console.error('[QuickSync] sync failed:', err?.message || err);
++      res.status(502).json({ message: err?.message || 'Sync failed' });
++    }
++  });
++
++  router.get('/conflicts', async (_req, res) => {
++    const r = await query(
++      `SELECT * FROM qs_sync_conflicts WHERE status='open' ORDER BY created_at DESC LIMIT 100`
++    ).catch(() => null);
++    r ? res.json(r.rows) : res.status(503).json({ message: 'Could not load conflicts' });
++  });
++
++  router.post('/conflicts/:id/resolve', async (req: any, res) => {
++    const { resolution } = req.body || {};
++    if (resolution !== 'keep_internal' && resolution !== 'accept_external') {
++      return res.status(400).json({ message: 'Invalid resolution' });
++    }
++    try {
++      const r = await query(`SELECT * FROM qs_sync_conflicts WHERE id=$1 AND status='open'`, [req.params.id]);
++      const conflict = r.rows[0];
++      if (!conflict) return res.status(404).json({ message: 'Open conflict not found' });
++
++      // Read Shopify again: the number stored with the conflict may be out of date.
++      const mapping = await makeStore(conflict.connection_id).getMapping(conflict.internal_id);
++      const live = mapping ? (await shopifyApi.getVariant(mapping.externalId))?.available : null;
++      if (live == null) return res.status(409).json({ message: 'Could not read current Shopify stock' });
++
++      if (resolution === 'accept_external') {
++        await DatasheetService.syncProductsFromPostgreSQLIfNeeded(0, true);
++        const updated = await DatasheetService.updateRecordAsync('products', conflict.internal_id, {
++          stock: Math.max(0, live),
++        });
++        if (!updated) return res.status(404).json({ message: 'Product no longer exists' });
++        assertWritten();
++        onCatalogChange('stock-updated', conflict.internal_id);
++      }
++      // Either way Shopify's value is now "seen". With keep_internal the next push overwrites it.
++      await query(
++        `UPDATE qs_entity_mappings SET last_quantity=$3, updated_at=now() WHERE connection_id=$1 AND internal_id=$2`,
++        [conflict.connection_id, conflict.internal_id, live]
++      );
++      await query(
++        `UPDATE qs_sync_conflicts SET status='resolved', resolution=$2, resolved_by=$3, resolved_at=now() WHERE id=$1`,
++        [conflict.id, resolution, req.authUser?.sub || null]
++      );
++      res.json({ success: true });
++    } catch (err: any) {
++      console.error('[QuickSync] resolve failed:', err?.message || err);
++      res.status(500).json({ message: 'Could not resolve the conflict' });
++    }
++  });
++
++  return router;
++}
+diff --git a/src/services/quicksync/schema.ts b/src/services/quicksync/schema.ts
+new file mode 100644
+index 0000000..d9138c0
+--- /dev/null
++++ b/src/services/quicksync/schema.ts
+@@ -0,0 +1,43 @@
++/** QuickSync tables. Inlined (not a .sql file) so it survives the esbuild/Vercel bundle. */
++export const QUICKSYNC_SCHEMA = `
++CREATE TABLE IF NOT EXISTS qs_connections (
++  id text PRIMARY KEY,
++  platform text NOT NULL,
++  display_name text NOT NULL,
++  created_at timestamptz NOT NULL DEFAULT now()
++);
++CREATE TABLE IF NOT EXISTS qs_entity_mappings (
++  connection_id text NOT NULL REFERENCES qs_connections(id) ON DELETE CASCADE,
++  internal_id text NOT NULL,
++  external_id text NOT NULL,
++  last_quantity integer,
++  updated_at timestamptz NOT NULL DEFAULT now(),
++  PRIMARY KEY (connection_id, internal_id)
++);
++CREATE TABLE IF NOT EXISTS qs_sync_jobs (
++  id text PRIMARY KEY,
++  platform text NOT NULL,
++  direction text NOT NULL,
++  status text NOT NULL,
++  processed_items integer NOT NULL DEFAULT 0,
++  failed_items integer NOT NULL DEFAULT 0,
++  error_summary text,
++  requested_by text,
++  created_at timestamptz NOT NULL DEFAULT now()
++);
++CREATE TABLE IF NOT EXISTS qs_sync_conflicts (
++  id text PRIMARY KEY,
++  connection_id text NOT NULL REFERENCES qs_connections(id) ON DELETE CASCADE,
++  internal_id text NOT NULL,
++  sku text NOT NULL,
++  internal_value integer NOT NULL,
++  external_value integer NOT NULL,
++  status text NOT NULL DEFAULT 'open',
++  resolution text,
++  resolved_by text,
++  resolved_at timestamptz,
++  created_at timestamptz NOT NULL DEFAULT now()
++);
++CREATE UNIQUE INDEX IF NOT EXISTS qs_conflicts_open_idx
++  ON qs_sync_conflicts(connection_id, internal_id) WHERE status = 'open';
++`;
+diff --git a/src/services/quicksync/shopify.ts b/src/services/quicksync/shopify.ts
+new file mode 100644
+index 0000000..87dea42
+--- /dev/null
++++ b/src/services/quicksync/shopify.ts
+@@ -0,0 +1,243 @@
++/** Minimal Shopify Admin GraphQL client for QuickSync. Server-side only. */
++import crypto from 'crypto';
++
++const API_VERSION = () => process.env.SHOPIFY_API_VERSION || '2026-10';
++
++export interface ShopifyVariant {
++  id: string;
++  sku: string;
++  price: number;
++  compareAtPrice: number | null;
++  productId: string;
++  title: string;
++  description: string;
++  status: string;
++  vendor: string;
++  productType: string;
++  imageUrl: string | null;
++  inventoryItemId: string;
++  /** null when the item is not stocked at the sync location */
++  available: number | null;
++}
++
++export interface NewShopifyProduct {
++  handle: string;
++  title: string;
++  description: string;
++  vendor: string;
++  productType: string;
++  sku: string;
++  price: number;
++  compareAtPrice: number | null;
++  quantity: number;
++  imageUrls: string[];
++}
++
++export interface ShopifyApi {
++  findBySku(sku: string): Promise<ShopifyVariant[]>;
++  getVariant(id: string): Promise<ShopifyVariant | null>;
++  listVariants(cursor?: string): Promise<{ items: ShopifyVariant[]; nextCursor: string | null }>;
++  createProduct(p: NewShopifyProduct): Promise<{ variantId: string }>;
++  updatePrice(v: ShopifyVariant, price: number, compareAtPrice: number | null): Promise<void>;
++  setAvailable(v: ShopifyVariant, quantity: number, expected: number): Promise<void>;
++}
++
++export function shopifyConfig() {
++  const domain = (process.env.SHOPIFY_STORE_DOMAIN || '').trim().toLowerCase();
++  const token = (process.env.SHOPIFY_ACCESS_TOKEN || '').trim();
++  const clientId = (process.env.SHOPIFY_CLIENT_ID || '').trim();
++  const clientSecret = (process.env.SHOPIFY_CLIENT_SECRET || '').trim();
++  const configured =
++    /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(domain) && Boolean(token || (clientId && clientSecret));
++  return { domain, token, clientId, clientSecret, configured };
++}
++
++let cachedToken: { key: string; value: string; expiresAt: number } | null = null;
++
++async function accessToken(): Promise<string> {
++  const c = shopifyConfig();
++  if (c.token) return c.token;
++  const key = `${c.domain}:${c.clientId}`;
++  if (cachedToken?.key === key && cachedToken.expiresAt > Date.now()) return cachedToken.value;
++  const res = await fetch(`https://${c.domain}/admin/oauth/access_token`, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++    body: new URLSearchParams({
++      grant_type: 'client_credentials',
++      client_id: c.clientId,
++      client_secret: c.clientSecret,
++    }),
++    signal: AbortSignal.timeout(10_000),
++  });
++  if (!res.ok) throw new Error(`Shopify authentication failed (HTTP ${res.status})`);
++  const data: any = await res.json();
++  cachedToken = {
++    key,
++    value: data.access_token,
++    expiresAt: Date.now() + Math.max(0, Number(data.expires_in || 3600) - 300) * 1000,
++  };
++  return cachedToken.value;
++}
++
++async function gql(query: string, variables: Record<string, unknown> = {}): Promise<any> {
++  const { domain, configured } = shopifyConfig();
++  if (!configured) throw new Error('Shopify is not configured');
++  for (let attempt = 0; ; attempt++) {
++    const res = await fetch(`https://${domain}/admin/api/${API_VERSION()}/graphql.json`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': await accessToken() },
++      body: JSON.stringify({ query, variables }),
++      signal: AbortSignal.timeout(15_000),
++    });
++    const body: any = await res.json().catch(() => ({}));
++    const throttled =
++      res.status === 429 || body.errors?.some?.((e: any) => e.extensions?.code === 'THROTTLED');
++    if (throttled && attempt < 3) {
++      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
++      continue;
++    }
++    if (!res.ok || body.errors) {
++      const message = body.errors?.[0]?.message || `HTTP ${res.status}`;
++      throw new Error(`Shopify API error: ${message}`);
++    }
++    return body.data;
++  }
++}
++
++function assertNoUserErrors(errors: Array<{ message: string }> | undefined) {
++  if (errors?.length) throw new Error(`Shopify rejected the change: ${errors.map((e) => e.message).join('; ')}`);
++}
++
++let cachedLocation: { domain: string; id: string } | null = null;
++
++async function locationId(): Promise<string> {
++  const configured = (process.env.SHOPIFY_LOCATION_ID || '').trim();
++  if (configured) {
++    return configured.startsWith('gid://') ? configured : `gid://shopify/Location/${configured}`;
++  }
++  const { domain } = shopifyConfig();
++  if (cachedLocation?.domain === domain) return cachedLocation.id;
++  const data = await gql(`{ locations(first: 2) { nodes { id } } }`);
++  if (data.locations.nodes.length !== 1) {
++    throw new Error('Set SHOPIFY_LOCATION_ID: the store does not have exactly one location');
++  }
++  cachedLocation = { domain, id: data.locations.nodes[0].id };
++  return cachedLocation.id;
++}
++
++const VARIANT_FIELDS = `
++  id sku price compareAtPrice
++  product { id title description status vendor productType featuredMedia { preview { image { url } } } }
++  inventoryItem { id inventoryLevel(locationId: $locationId) { quantities(names: ["available"]) { quantity } } }
++`;
++
++function toVariant(n: any): ShopifyVariant {
++  return {
++    id: n.id,
++    sku: (n.sku || '').trim(),
++    price: Number(n.price),
++    compareAtPrice: n.compareAtPrice == null ? null : Number(n.compareAtPrice),
++    productId: n.product.id,
++    title: n.product.title,
++    description: n.product.description || '',
++    status: n.product.status,
++    vendor: n.product.vendor || '',
++    productType: n.product.productType || '',
++    imageUrl: n.product.featuredMedia?.preview?.image?.url || null,
++    inventoryItemId: n.inventoryItem.id,
++    available: n.inventoryItem.inventoryLevel?.quantities?.[0]?.quantity ?? null,
++  };
++}
++
++export const shopifyApi: ShopifyApi = {
++  async findBySku(sku) {
++    const escaped = sku.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
++    const data = await gql(
++      `query($q: String!, $locationId: ID!) { productVariants(first: 10, query: $q) { nodes { ${VARIANT_FIELDS} } } }`,
++      { q: `sku:"${escaped}"`, locationId: await locationId() }
++    );
++    return data.productVariants.nodes.map(toVariant).filter((v: ShopifyVariant) => v.sku === sku);
++  },
++
++  async getVariant(id) {
++    const data = await gql(
++      `query($id: ID!, $locationId: ID!) { productVariant(id: $id) { ${VARIANT_FIELDS} } }`,
++      { id, locationId: await locationId() }
++    );
++    return data.productVariant ? toVariant(data.productVariant) : null;
++  },
++
++  async listVariants(cursor) {
++    const data = await gql(
++      `query($after: String, $locationId: ID!) { productVariants(first: 20, after: $after) {
++         nodes { ${VARIANT_FIELDS} } pageInfo { hasNextPage endCursor } } }`,
++      { after: cursor || null, locationId: await locationId() }
++    );
++    const { nodes, pageInfo } = data.productVariants;
++    return { items: nodes.map(toVariant), nextCursor: pageInfo.hasNextPage ? pageInfo.endCursor : null };
++  },
++
++  async createProduct(p) {
++    const data = await gql(
++      `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
++         productSet(synchronous: true, input: $input, identifier: $identifier) {
++           product { variants(first: 1) { nodes { id } } } userErrors { message } } }`,
++      {
++        identifier: { handle: p.handle },
++        input: {
++          handle: p.handle,
++          title: p.title,
++          descriptionHtml: p.description.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
++          vendor: p.vendor,
++          productType: p.productType,
++          status: 'DRAFT', // reviewed and published by a human in Shopify admin
++          files: p.imageUrls.map((originalSource) => ({ originalSource, contentType: 'IMAGE' })),
++          productOptions: [{ name: 'Title', values: [{ name: 'Default Title' }] }],
++          variants: [
++            {
++              optionValues: [{ optionName: 'Title', name: 'Default Title' }],
++              price: p.price,
++              compareAtPrice: p.compareAtPrice,
++              inventoryItem: { sku: p.sku, tracked: true },
++              inventoryQuantities: [{ locationId: await locationId(), name: 'available', quantity: p.quantity }],
++            },
++          ],
++        },
++      }
++    );
++    assertNoUserErrors(data.productSet.userErrors);
++    return { variantId: data.productSet.product.variants.nodes[0].id };
++  },
++
++  async updatePrice(v, price, compareAtPrice) {
++    const data = await gql(
++      `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
++         productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { message } } }`,
++      { productId: v.productId, variants: [{ id: v.id, price, compareAtPrice }] }
++    );
++    assertNoUserErrors(data.productVariantsBulkUpdate.userErrors);
++  },
++
++  async setAvailable(v, quantity, expected) {
++    const data = await gql(
++      `mutation($input: InventorySetQuantitiesInput!, $key: String!) {
++         inventorySetQuantities(input: $input) @idempotent(key: $key) { userErrors { message } } }`,
++      {
++        key: crypto.randomUUID(),
++        input: {
++          name: 'available',
++          reason: 'correction',
++          quantities: [
++            {
++              inventoryItemId: v.inventoryItemId,
++              locationId: await locationId(),
++              quantity,
++              changeFromQuantity: expected, // compare-and-swap: fails if Shopify changed meanwhile
++            },
++          ],
++        },
++      }
++    );
++    assertNoUserErrors(data.inventorySetQuantities.userErrors);
++  },
++};
+diff --git a/src/services/quicksync/sync.test.ts b/src/services/quicksync/sync.test.ts
+new file mode 100644
+index 0000000..2ad2d17
+--- /dev/null
++++ b/src/services/quicksync/sync.test.ts
+@@ -0,0 +1,89 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { pushProducts, importProducts, sellingPrice, Mapping, SyncStore } from './sync';
++import type { ShopifyApi, ShopifyVariant } from './shopify';
++import type { Product } from '../../types';
++
++const product = (over: Partial<Product> = {}) =>
++  ({ id: 'p1', name: 'Mug', sku: 'MUG-1', price: 20, discount: 0, stock: 10, images: [], ...over }) as Product;
++
++const variant = (over: Partial<ShopifyVariant> = {}) =>
++  ({ id: 'v1', sku: 'MUG-1', price: 20, compareAtPrice: null, available: 10, status: 'ACTIVE', title: 'Mug', ...over }) as ShopifyVariant;
++
++function harness(existing: ShopifyVariant | null, mapping: Mapping | null = null) {
++  const calls: string[] = [];
++  const api: ShopifyApi = {
++    findBySku: async () => (existing ? [existing] : []),
++    getVariant: async () => existing,
++    listVariants: async () => ({ items: [], nextCursor: null }),
++    createProduct: async () => { calls.push('create'); return { variantId: 'v1' }; },
++    updatePrice: async () => { calls.push('price'); },
++    setAvailable: async (_v, q, expected) => { calls.push(`stock:${expected}->${q}`); },
++  };
++  const store: SyncStore = {
++    getMapping: async () => mapping,
++    saveMapping: async (_p, _e, q) => { calls.push(`map:${q}`); },
++    closeConflict: async () => {},
++    openConflict: async (_p, _s, i, e) => { calls.push(`conflict:${i}/${e}`); },
++  };
++  return { api, store, calls };
++}
++
++const push = (h: ReturnType<typeof harness>, p = product(), dryRun = false) =>
++  pushProducts([p], [p], h.api, h.store, dryRun);
++
++test('discount becomes selling price plus compare-at price', () => {
++  assert.deepEqual(sellingPrice({ price: 100, discount: 15 }), { price: 85, compareAtPrice: 100 });
++});
++
++test('creates a missing product', async () => {
++  const h = harness(null);
++  await push(h);
++  assert.deepEqual(h.calls, ['create', 'map:10']);
++});
++
++test('updates stock when Shopify is unchanged since last sync', async () => {
++  const h = harness(variant({ available: 10 }), { externalId: 'v1', lastQuantity: 10 });
++  await push(h, product({ stock: 7 }));
++  assert.deepEqual(h.calls, ['stock:10->7', 'map:7']);
++});
++
++test('does not restore units sold on Shopify', async () => {
++  const h = harness(variant({ available: 8 }), { externalId: 'v1', lastQuantity: 10 });
++  await push(h);
++  assert.deepEqual(h.calls, ['map:10', 'conflict:10/8']);
++});
++
++test('first link with different stock is a conflict', async () => {
++  const h = harness(variant({ available: 3 }));
++  await push(h);
++  assert.deepEqual(h.calls, ['map:null', 'conflict:10/3']);
++});
++
++test('dry run writes nothing', async () => {
++  const h = harness(null);
++  const r = await push(h, product(), true);
++  assert.equal(r.changes.length, 1);
++  assert.deepEqual(h.calls, []);
++});
++
++test('duplicate AMTA SKUs are refused', async () => {
++  const h = harness(null);
++  const all = [product(), product({ id: 'p2' })];
++  const r = await pushProducts(all, all, h.api, h.store, false);
++  assert.equal(r.failed, 2);
++  assert.deepEqual(h.calls, []);
++});
++
++test('import creates only unknown SKUs', async () => {
++  const h = harness(null);
++  const created: string[] = [];
++  await importProducts(
++    [variant(), variant({ id: 'v2', sku: 'NEW-1' })],
++    [product()],
++    async (d) => { created.push(d.sku); return { ...d, id: 'p9' } as Product; },
++    h.store,
++    false
++  );
++  assert.deepEqual(created, ['NEW-1']);
++});
+diff --git a/src/services/quicksync/sync.ts b/src/services/quicksync/sync.ts
+new file mode 100644
+index 0000000..523096c
+--- /dev/null
++++ b/src/services/quicksync/sync.ts
+@@ -0,0 +1,175 @@
++/**
++ * Sync rules:
++ *  - AMTA is the master for price and stock.
++ *  - Shopify stock is overwritten only if it still equals the quantity QuickSync last saw.
++ *    Otherwise (a Shopify sale or manual edit) a conflict is recorded for an admin.
++ *  - Import only creates products whose SKU does not exist in AMTA; it never overwrites.
++ */
++import type { Product } from '../../types';
++import type { ShopifyApi, ShopifyVariant } from './shopify';
++
++export interface Mapping { externalId: string; lastQuantity: number | null }
++
++export interface SyncStore {
++  getMapping(productId: string): Promise<Mapping | null>;
++  saveMapping(productId: string, externalId: string, lastQuantity: number | null): Promise<void>;
++  openConflict(productId: string, sku: string, internal: number, external: number): Promise<void>;
++  closeConflict(productId: string): Promise<void>;
++}
++
++export interface SyncResult {
++  processed: number;
++  failed: number;
++  changes: string[];
++  errors: string[];
++}
++
++export const emptyResult = (): SyncResult => ({ processed: 0, failed: 0, changes: [], errors: [] });
++
++const money = (n: number) => Math.round(n * 100) / 100;
++
++export function sellingPrice(p: Pick<Product, 'price' | 'discount'>) {
++  const discount = Math.max(0, Math.min(100, Number(p.discount) || 0));
++  return {
++    price: money(p.price * (1 - discount / 100)),
++    compareAtPrice: discount > 0 ? money(p.price) : null,
++  };
++}
++
++const skuCounts = (products: Product[]) => {
++  const counts = new Map<string, number>();
++  for (const p of products) {
++    const sku = (p.sku || '').trim();
++    if (sku) counts.set(sku, (counts.get(sku) || 0) + 1);
++  }
++  return counts;
++};
++
++export async function pushProducts(
++  batch: Product[],
++  allProducts: Product[],
++  api: ShopifyApi,
++  store: SyncStore,
++  dryRun: boolean
++): Promise<SyncResult> {
++  const result = emptyResult();
++  const counts = skuCounts(allProducts);
++
++  for (const p of batch) {
++    const sku = (p.sku || '').trim();
++    try {
++      if (!sku) throw new Error('product has no SKU');
++      if ((counts.get(sku) || 0) > 1) throw new Error(`SKU ${sku} is used by more than one AMTA product`);
++
++      const { price, compareAtPrice } = sellingPrice(p);
++      const quantity = Math.max(0, Math.round(Number(p.stock) || 0));
++      const mapping = await store.getMapping(p.id);
++
++      let variant: ShopifyVariant | null = mapping ? await api.getVariant(mapping.externalId) : null;
++      if (!variant) {
++        const matches = await api.findBySku(sku);
++        if (matches.length > 1) throw new Error(`SKU ${sku} matches several Shopify variants`);
++        variant = matches[0] || null;
++      }
++
++      if (!variant) {
++        result.changes.push(`${sku}: create draft product (price ${price}, stock ${quantity})`);
++        if (!dryRun) {
++          const created = await api.createProduct({
++            handle: `amta-${p.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
++            title: p.name,
++            description: p.description || '',
++            vendor: p.brand || '',
++            productType: p.category || '',
++            sku,
++            price,
++            compareAtPrice,
++            quantity,
++            imageUrls: (p.images || []).filter((u) => u.startsWith('https://')).slice(0, 5),
++          });
++          await store.saveMapping(p.id, created.variantId, quantity);
++        }
++        result.processed++;
++        continue;
++      }
++
++      if (money(variant.price) !== price || (variant.compareAtPrice ?? null) !== compareAtPrice) {
++        result.changes.push(`${sku}: price ${variant.price} -> ${price}`);
++        if (!dryRun) await api.updatePrice(variant, price, compareAtPrice);
++      }
++
++      if (variant.available === null) throw new Error(`SKU ${sku} is not stocked at the sync location`);
++      const baseline = mapping?.externalId === variant.id ? mapping.lastQuantity : null;
++
++      if (variant.available === quantity) {
++        if (!dryRun) {
++          await store.saveMapping(p.id, variant.id, quantity);
++          await store.closeConflict(p.id); // both sides agree again
++        }
++      } else if (baseline !== null && variant.available === baseline) {
++        result.changes.push(`${sku}: stock ${variant.available} -> ${quantity}`);
++        if (!dryRun) {
++          await api.setAvailable(variant, quantity, variant.available);
++          await store.saveMapping(p.id, variant.id, quantity);
++        }
++      } else {
++        result.changes.push(`${sku}: CONFLICT stock AMTA ${quantity} vs Shopify ${variant.available}`);
++        if (!dryRun) {
++          await store.saveMapping(p.id, variant.id, baseline);
++          await store.openConflict(p.id, sku, quantity, variant.available);
++        }
++      }
++      result.processed++;
++    } catch (err: any) {
++      result.failed++;
++      result.errors.push(`${p.name}: ${err?.message || err}`);
++    }
++  }
++  return result;
++}
++
++export async function importProducts(
++  variants: ShopifyVariant[],
++  allProducts: Product[],
++  create: (product: Omit<Product, 'id' | 'createdAt'>) => Promise<Product>,
++  store: SyncStore,
++  dryRun: boolean
++): Promise<SyncResult> {
++  const result = emptyResult();
++  const known = new Set(skuCounts(allProducts).keys());
++
++  for (const v of variants) {
++    if (!v.sku || known.has(v.sku) || v.status !== 'ACTIVE') continue;
++    known.add(v.sku);
++    try {
++      const stock = Math.max(0, v.available ?? 0);
++      result.changes.push(`${v.sku}: import "${v.title}" from Shopify (price ${v.price}, stock ${stock})`);
++      if (!dryRun) {
++        const created = await create({
++          name: v.title,
++          description: v.description || 'Imported from Shopify.',
++          images: v.imageUrl ? [v.imageUrl] : [],
++          price: v.price,
++          discount: 0,
++          category: v.productType || 'Imported',
++          brand: v.vendor || 'Unbranded',
++          sku: v.sku,
++          stock,
++          rating: 0,
++          reviewsCount: 0,
++          tags: ['shopify'],
++          specifications: {},
++          variants: [],
++          shippingInfo: { weight: 0, dimensions: '', estimatedDays: '', returnPolicy: '', cost: 0 },
++          sellerId: 'user_seller',
++        });
++        await store.saveMapping(created.id, v.id, stock);
++      }
++      result.processed++;
++    } catch (err: any) {
++      result.failed++;
++      result.errors.push(`${v.sku}: ${err?.message || err}`);
++    }
++  }
++  return result;
++}
+-- 
+2.43.0
+
+
+From 5ac55e09b66ce3b1f87d909d10d48f30ac957857 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 12:06:10 +0000
+Subject: [PATCH 2/2] feat: add WooCommerce, Amazon and Flipkart to QuickSync
+
+Amazon and Flipkart update existing listings only and send no prices
+until a price rate is configured. Order sync is not implemented.
+Not tested against real seller accounts.
+---
+ .env.example                          |  27 ++++++
+ docs/QUICKSYNC.md                     |  34 +++++---
+ src/components/QuickSyncPanel.tsx     |  49 +++++++----
+ src/services/quicksync/amazon.ts      | 120 ++++++++++++++++++++++++++
+ src/services/quicksync/channel.ts     |  51 +++++++++++
+ src/services/quicksync/flipkart.ts    |  99 +++++++++++++++++++++
+ src/services/quicksync/http.ts        |  24 ++++++
+ src/services/quicksync/registry.ts    |  51 +++++++++++
+ src/services/quicksync/routes.ts      |  55 ++++++++----
+ src/services/quicksync/shopify.ts     |  51 +++--------
+ src/services/quicksync/sync.test.ts   |  55 +++++++++---
+ src/services/quicksync/sync.ts        |  58 +++++++++----
+ src/services/quicksync/woocommerce.ts |  89 +++++++++++++++++++
+ 13 files changed, 644 insertions(+), 119 deletions(-)
+ create mode 100644 src/services/quicksync/amazon.ts
+ create mode 100644 src/services/quicksync/channel.ts
+ create mode 100644 src/services/quicksync/flipkart.ts
+ create mode 100644 src/services/quicksync/http.ts
+ create mode 100644 src/services/quicksync/registry.ts
+ create mode 100644 src/services/quicksync/woocommerce.ts
+
+diff --git a/.env.example b/.env.example
+index 529c5de..6c2235a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -96,3 +96,30 @@ SHOPIFY_CLIENT_SECRET=
+ SHOPIFY_ACCESS_TOKEN=
+ # Required only if the store has more than one location
+ SHOPIFY_LOCATION_ID=
++
++# QuickSync price rates: AMTA price x rate = channel price.
++# Shopify/WooCommerce default to 1. Amazon/Flipkart send NO prices until a rate is set.
++SHOPIFY_PRICE_RATE=
++WOOCOMMERCE_PRICE_RATE=
++AMAZON_PRICE_RATE=
++FLIPKART_PRICE_RATE=
++
++# QuickSync: WooCommerce (REST API key with read/write; https only)
++WOOCOMMERCE_URL=
++WOOCOMMERCE_CONSUMER_KEY=
++WOOCOMMERCE_CONSUMER_SECRET=
++
++# QuickSync: Amazon SP-API (defaults are amazon.in)
++AMAZON_SELLER_ID=
++AMAZON_LWA_CLIENT_ID=
++AMAZON_LWA_CLIENT_SECRET=
++AMAZON_REFRESH_TOKEN=
++AMAZON_MARKETPLACE_ID=A21TJRUUN4KGV
++AMAZON_ENDPOINT=https://sellingpartnerapi-eu.amazon.com
++AMAZON_CURRENCY=INR
++
++# QuickSync: Flipkart Seller API
++FLIPKART_APP_ID=
++FLIPKART_APP_SECRET=
++# Required if a listing has more than one location
++FLIPKART_LOCATION_ID=
+diff --git a/docs/QUICKSYNC.md b/docs/QUICKSYNC.md
+index c7d4482..20ed317 100644
+--- a/docs/QUICKSYNC.md
++++ b/docs/QUICKSYNC.md
+@@ -4,25 +4,31 @@ Admin dashboard → QuickSync. API under `/api/quicksync` (admin role required).
+ 
+ ## Status
+ 
+-| Platform | State |
+-| --- | --- |
+-| Shopify | Product create, price and stock push; import of new products. Not yet tested against a real store. |
+-| WooCommerce, Amazon, Flipkart | Not implemented. |
+-| Orders (all platforms) | Not implemented. |
++None of these has been tested against a real seller account.
++
++| Platform | Push price and stock | Create products | Import into AMTA |
++| --- | --- | --- | --- |
++| Shopify | yes | yes (draft) | yes |
++| WooCommerce | yes | yes (draft) | yes (simple products) |
++| Amazon | existing listings, seller-fulfilled stock | no, use Seller Central | yes |
++| Flipkart | existing listings | no, use Seller Hub | yes (active listings) |
++
++Order sync is not implemented on any platform.
+ 
+ ## Setup
+-1. Create an app for your store with the scopes listed in `.env.example`.
+-2. Set the `SHOPIFY_*` variables (locally in `.env`, or in Vercel project settings) and redeploy.
+-3. Test on a Shopify development store first. Use **Preview** before any real sync.
++1. Get API access for each platform (Amazon needs an approved SP-API app; Flipkart a Seller API app).
++2. Set that platform's variables from `.env.example` on the server and redeploy.
++3. Set the price rates. Use a test store or a few test SKUs first, and always **Preview**.
+ 
+ ## Rules
+ - AMTA is the master for price and stock. Products are matched by SKU.
+-- New Shopify products are created as drafts.
+-- Stock is overwritten only if Shopify still has the quantity QuickSync last saw; otherwise a conflict is raised.
+-- Import adds active Shopify variants whose SKU is unknown to AMTA, one product per variant. It never overwrites.
+-- Prices are copied as numbers, with no currency conversion.
++- Stock is overwritten only if the channel still has the quantity QuickSync last saw; otherwise a conflict is raised.
++  Only Shopify can enforce this atomically; on the others a sale in the second between read and write can be lost.
++- Amazon and Flipkart apply changes later, so wait 30 minutes before checking the same SKU again.
++- Import adds active items whose SKU is unknown to AMTA. It never overwrites.
++- Flipkart MRP is never changed; a selling price above MRP is rejected.
+ 
+ ## Limits
+-- Shopify sales do not reduce AMTA stock until you resolve the conflict ("Use Shopify"). AMTA sales reach
+-  Shopify only when you run a push. Until order sync and automation exist, items can be oversold.
++- Channel sales do not reduce AMTA stock until you resolve the conflict ("Use channel stock"). AMTA sales reach
++  channels only when you run a push. With several channels, items can be oversold.
+ - Sync is manual. Keep the browser tab open until it finishes (batches of 5 products).
+diff --git a/src/components/QuickSyncPanel.tsx b/src/components/QuickSyncPanel.tsx
+index 56ed3ef..839b8c1 100644
+--- a/src/components/QuickSyncPanel.tsx
++++ b/src/components/QuickSyncPanel.tsx
+@@ -1,8 +1,10 @@
+ import React, { useCallback, useEffect, useState } from 'react';
+ import { parseJsonSafe } from '../utils/safeJson';
+ 
+-interface Conflict { id: string; sku: string; internal_value: number; external_value: number }
+-interface Job { id: string; direction: string; status: string; processed_items: number; failed_items: number; created_at: string }
++interface Conflict { id: string; connection_id: string; sku: string; internal_value: number; external_value: number }
++interface Job { id: string; platform: string; direction: string; status: string; processed_items: number; failed_items: number; created_at: string }
++
++interface Channel { platform: string; label: string; configured: boolean; canCreate: boolean; pricesEnabled: boolean }
+ 
+ const button = 'px-4 py-2 rounded-lg text-xs font-bold border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 disabled:opacity-50 cursor-pointer';
+ const card = 'p-5 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-100 dark:border-neutral-800 space-y-3 text-xs text-neutral-700 dark:text-neutral-300';
+@@ -17,7 +19,11 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
+ }
+ 
+ export function QuickSyncPanel() {
+-  const [domain, setDomain] = useState<string | null>(null);
++  const [channels, setChannels] = useState<Channel[]>([]);
++  const [platform, setPlatform] = useState('shopify');
++  const channel = channels.find((c) => c.platform === platform);
++  const label = channel?.label || platform;
++  const ready = Boolean(channel?.configured);
+   const [busy, setBusy] = useState('');
+   const [message, setMessage] = useState('');
+   const [log, setLog] = useState<string[]>([]);
+@@ -26,8 +32,7 @@ export function QuickSyncPanel() {
+ 
+   const refresh = useCallback(async () => {
+     try {
+-      const status = await api<{ shopify: { domain: string | null } }>('/status');
+-      setDomain(status.shopify.domain);
++      setChannels(await api<Channel[]>('/status'));
+       setConflicts(await api<Conflict[]>('/conflicts'));
+       setJobs(await api<Job[]>('/jobs'));
+     } catch (e: any) {
+@@ -39,8 +44,8 @@ export function QuickSyncPanel() {
+ 
+   const run = async (direction: 'push' | 'import', dryRun: boolean) => {
+     if (!dryRun && !window.confirm(direction === 'push'
+-      ? 'Write AMTA prices and stock to Shopify?'
+-      : 'Add new Shopify products to the live AMTA catalog?')) return;
++      ? `Write AMTA prices and stock to ${label}?`
++      : `Add new ${label} products to the live AMTA catalog?`)) return;
+     setBusy(`${direction}-${dryRun}`);
+     setMessage('');
+     setLog([]);
+@@ -49,7 +54,7 @@ export function QuickSyncPanel() {
+       let failed = 0;
+       do {
+         const r: { changes: string[]; errors: string[]; failed: number; next: string | null } =
+-          await api('/shopify/sync', { direction, dryRun, cursor });
++          await api(`/${platform}/sync`, { direction, dryRun, cursor });
+         setLog((prev) => [...prev, ...r.changes, ...r.errors.map((x) => `ERROR ${x}`)]);
+         failed += r.failed;
+         cursor = r.next;
+@@ -76,14 +81,24 @@ export function QuickSyncPanel() {
+   return (
+     <div className="space-y-4">
+       <div className={card}>
+-        <h3 className="text-sm font-black text-neutral-900 dark:text-white">QuickSync: Shopify</h3>
+-        <p>{domain ? `Store: ${domain}` : 'Not configured. Set the SHOPIFY_* variables on the server (see docs/QUICKSYNC.md).'}</p>
++        <h3 className="text-sm font-black text-neutral-900 dark:text-white">QuickSync</h3>
++        <div className="flex flex-wrap gap-2">
++          {channels.map((c) => (
++            <button key={c.platform} type="button" disabled={!!busy} aria-pressed={c.platform === platform}
++              className={`${button} ${c.platform === platform ? 'bg-neutral-900 !text-white dark:bg-white dark:!text-neutral-950' : ''}`}
++              onClick={() => { setPlatform(c.platform); setLog([]); setMessage(''); }}>
++              {c.label}{c.configured ? '' : ' (not set up)'}
++            </button>
++          ))}
++        </div>
++        {!ready && <p>Set this platform's variables on the server (see docs/QUICKSYNC.md).</p>}
++        {ready && !channel?.pricesEnabled && <p>Prices are off: set the {label} price rate. Only stock is pushed.</p>}
+         {(['push', 'import'] as const).map((d) => (
+           <div key={d} className="flex flex-wrap items-center gap-2">
+-            <span className="w-32 font-bold">{d === 'push' ? 'AMTA → Shopify' : 'Shopify → AMTA'}</span>
+-            <button type="button" className={button} disabled={!domain || !!busy} onClick={() => void run(d, true)}>Preview</button>
+-            <button type="button" className={button} disabled={!domain || !!busy} onClick={() => void run(d, false)}>
+-              {busy === `${d}-false` ? 'Syncing…' : d === 'push' ? 'Push products, price, stock' : 'Import new products'}
++            <span className="w-40 font-bold">{d === 'push' ? `AMTA → ${label}` : `${label} → AMTA`}</span>
++            <button type="button" className={button} disabled={!ready || !!busy} onClick={() => void run(d, true)}>Preview</button>
++            <button type="button" className={button} disabled={!ready || !!busy} onClick={() => void run(d, false)}>
++              {busy === `${d}-false` ? 'Syncing…' : d === 'import' ? 'Import new products' : channel?.canCreate ? 'Push products, price, stock' : 'Push price, stock'}
+             </button>
+           </div>
+         ))}
+@@ -96,9 +111,9 @@ export function QuickSyncPanel() {
+           <h3 className="text-sm font-black">Stock conflicts</h3>
+           {conflicts.map((c) => (
+             <div key={c.id} className="flex flex-wrap items-center gap-2">
+-              <span>{c.sku}: AMTA {c.internal_value}, Shopify {c.external_value}</span>
++              <span>{c.connection_id.split(':')[0]} {c.sku}: AMTA {c.internal_value}, channel {c.external_value}</span>
+               <button type="button" className={button} onClick={() => void resolve(c.id, 'keep_internal')}>Keep AMTA</button>
+-              <button type="button" className={button} onClick={() => void resolve(c.id, 'accept_external')}>Use Shopify</button>
++              <button type="button" className={button} onClick={() => void resolve(c.id, 'accept_external')}>Use channel stock</button>
+             </div>
+           ))}
+         </div>
+@@ -108,7 +123,7 @@ export function QuickSyncPanel() {
+         <div className={card}>
+           <h3 className="text-sm font-black">Recent batches</h3>
+           {jobs.map((j) => (
+-            <p key={j.id}>{new Date(j.created_at).toLocaleString()}: {j.direction}, {j.status}, {j.processed_items} ok / {j.failed_items} failed</p>
++            <p key={j.id}>{new Date(j.created_at).toLocaleString()}: {j.platform}, {j.direction}, {j.status}, {j.processed_items} ok / {j.failed_items} failed</p>
+           ))}
+         </div>
+       )}
+diff --git a/src/services/quicksync/amazon.ts b/src/services/quicksync/amazon.ts
+new file mode 100644
+index 0000000..c2617f2
+--- /dev/null
++++ b/src/services/quicksync/amazon.ts
+@@ -0,0 +1,120 @@
++/**
++ * Amazon SP-API, Listings Items 2021-08-01. Updates price and seller-fulfilled stock of
++ * existing listings. The item id is the seller SKU. Defaults target amazon.in.
++ */
++import type { ChannelApi, ChannelItem } from './channel';
++import { requestJson, env } from './http';
++
++export function amazonConfig() {
++  const c = {
++    sellerId: env('AMAZON_SELLER_ID'),
++    clientId: env('AMAZON_LWA_CLIENT_ID'),
++    clientSecret: env('AMAZON_LWA_CLIENT_SECRET'),
++    refreshToken: env('AMAZON_REFRESH_TOKEN'),
++    marketplaceId: env('AMAZON_MARKETPLACE_ID') || 'A21TJRUUN4KGV',
++    endpoint: env('AMAZON_ENDPOINT') || 'https://sellingpartnerapi-eu.amazon.com',
++    currency: env('AMAZON_CURRENCY') || 'INR',
++  };
++  return {
++    ...c,
++    configured: Boolean(c.sellerId && c.clientId && c.clientSecret && c.refreshToken),
++    account: `${c.sellerId}:${c.marketplaceId}`,
++  };
++}
++
++let token: { key: string; value: string; expiresAt: number } | null = null;
++
++async function accessToken() {
++  const c = amazonConfig();
++  const key = `${c.clientId}:${c.refreshToken}`;
++  if (token?.key === key && token.expiresAt > Date.now()) return token.value;
++  const r = await requestJson('Amazon login', 'https://api.amazon.com/auth/o2/token', {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++    body: new URLSearchParams({
++      grant_type: 'refresh_token',
++      refresh_token: c.refreshToken,
++      client_id: c.clientId,
++      client_secret: c.clientSecret,
++    }),
++  });
++  token = { key, value: r!.data.access_token, expiresAt: Date.now() + (r!.data.expires_in - 300) * 1000 };
++  return token.value;
++}
++
++async function call(suffix: string, params: Record<string, string>, method = 'GET', body?: unknown, allow404 = false) {
++  const c = amazonConfig();
++  const query = new URLSearchParams({ marketplaceIds: c.marketplaceId, ...params });
++  return requestJson('Amazon', `${c.endpoint}/listings/2021-08-01/items/${encodeURIComponent(c.sellerId)}${suffix}?${query}`, {
++    method,
++    headers: { 'x-amz-access-token': await accessToken(), 'Content-Type': 'application/json' },
++    body: body ? JSON.stringify(body) : undefined,
++  }, allow404);
++}
++
++const INCLUDED = 'summaries,attributes,fulfillmentAvailability';
++
++type AmazonItem = ChannelItem & { listingType: string };
++
++function toItem(d: any): AmazonItem {
++  const { marketplaceId } = amazonConfig();
++  const summary = d.summaries?.find((s: any) => s.marketplaceId === marketplaceId) || d.summaries?.[0] || {};
++  const offer = d.attributes?.purchasable_offer?.find(
++    (o: any) => o.marketplace_id === marketplaceId && (!o.audience || o.audience === 'ALL')
++  );
++  const own = d.fulfillmentAvailability?.find((f: any) => f.fulfillmentChannelCode === 'DEFAULT');
++  return {
++    id: d.sku,
++    sku: d.sku,
++    price: Number(offer?.our_price?.[0]?.schedule?.[0]?.value_with_tax ?? 0),
++    compareAtPrice: null,
++    title: summary.itemName || d.sku,
++    description: d.attributes?.product_description?.[0]?.value || '',
++    status: summary.status?.includes('BUYABLE') ? 'ACTIVE' : 'INACTIVE',
++    vendor: d.attributes?.brand?.[0]?.value || '',
++    productType: summary.productType || '',
++    imageUrl: summary.mainImage?.link || null,
++    available: own ? Number(own.quantity ?? 0) : null,
++    listingType: summary.productType || 'PRODUCT',
++  };
++}
++
++async function patch(item: ChannelItem, path: string, value: unknown) {
++  const r = await call(`/${encodeURIComponent(item.sku)}`, {}, 'PATCH', {
++    productType: (item as AmazonItem).listingType,
++    // "merge" changes only the fields sent, keeping sale schedules, handling time, etc.
++    patches: [{ op: 'merge', path, value: [value] }],
++  });
++  if (r!.data.status !== 'ACCEPTED') {
++    throw new Error(`Amazon rejected the change: ${r!.data.issues?.map((i: any) => i.message).join('; ') || r!.data.status}`);
++  }
++}
++
++async function getItem(sku: string) {
++  const r = await call(`/${encodeURIComponent(sku)}`, { includedData: INCLUDED }, 'GET', undefined, true);
++  return r ? toItem(r.data) : null;
++}
++
++export const amazonApi: ChannelApi = {
++  getItem,
++  async findBySku(sku) {
++    const item = await getItem(sku);
++    return item ? [item] : [];
++  },
++  async list(cursor) {
++    const r = await call('', { includedData: INCLUDED, pageSize: '20', ...(cursor ? { pageToken: cursor } : {}) });
++    return { items: (r!.data.items || []).map(toItem), nextCursor: r!.data.pagination?.nextToken || null };
++  },
++  async updatePrice(item, price) {
++    const { marketplaceId, currency } = amazonConfig();
++    await patch(item, '/attributes/purchasable_offer', {
++      marketplace_id: marketplaceId,
++      currency,
++      audience: 'ALL',
++      our_price: [{ schedule: [{ value_with_tax: price }] }],
++    });
++  },
++  async setAvailable(item, quantity) {
++    await patch(item, '/attributes/fulfillment_availability', { fulfillment_channel_code: 'DEFAULT', quantity });
++  },
++};
+diff --git a/src/services/quicksync/channel.ts b/src/services/quicksync/channel.ts
+new file mode 100644
+index 0000000..dbdfe9a
+--- /dev/null
++++ b/src/services/quicksync/channel.ts
+@@ -0,0 +1,51 @@
++/** Contract every marketplace connector implements. */
++export type Platform = 'shopify' | 'woocommerce' | 'amazon' | 'flipkart';
++
++export interface ChannelItem {
++  id: string;
++  sku: string;
++  price: number;
++  compareAtPrice: number | null;
++  title: string;
++  description: string;
++  /** 'ACTIVE' items are eligible for import */
++  status: string;
++  vendor: string;
++  productType: string;
++  imageUrl: string | null;
++  /** null when the seller does not manage this stock (e.g. Amazon FBA) */
++  available: number | null;
++}
++
++export interface NewProduct {
++  handle: string;
++  title: string;
++  description: string;
++  vendor: string;
++  productType: string;
++  sku: string;
++  price: number;
++  compareAtPrice: number | null;
++  quantity: number;
++  imageUrls: string[];
++}
++
++export interface ChannelApi {
++  findBySku(sku: string): Promise<ChannelItem[]>;
++  getItem(id: string): Promise<ChannelItem | null>;
++  list(cursor?: string): Promise<{ items: ChannelItem[]; nextCursor: string | null }>;
++  /** Absent when the marketplace needs listings to be created in its own seller portal. */
++  createProduct?(p: NewProduct): Promise<{ id: string }>;
++  updatePrice(item: ChannelItem, price: number, compareAtPrice: number | null): Promise<void>;
++  setAvailable(item: ChannelItem, quantity: number, expected: number): Promise<void>;
++}
++
++export interface ChannelRules {
++  /** AMTA price x rate = channel price. null: currency not configured, so prices are left alone. */
++  priceRate: number | null;
++  roundPrice(n: number): number;
++  /** whether AMTA discounts are sent as a separate "compare at" price */
++  compareAt: boolean;
++  /** channel applies writes later, so a just-written value can read back stale */
++  delayedWrites: boolean;
++}
+diff --git a/src/services/quicksync/flipkart.ts b/src/services/quicksync/flipkart.ts
+new file mode 100644
+index 0000000..51eba3c
+--- /dev/null
++++ b/src/services/quicksync/flipkart.ts
+@@ -0,0 +1,99 @@
++/** Flipkart Marketplace Seller API v3. Updates existing listings. The item id is the seller SKU. */
++import type { ChannelApi, ChannelItem } from './channel';
++import { requestJson, env } from './http';
++
++const BASE = 'https://api.flipkart.net';
++
++export function flipkartConfig() {
++  const appId = env('FLIPKART_APP_ID');
++  const appSecret = env('FLIPKART_APP_SECRET');
++  return { appId, appSecret, locationId: env('FLIPKART_LOCATION_ID'), configured: Boolean(appId && appSecret), account: appId };
++}
++
++let token: { key: string; value: string; expiresAt: number } | null = null;
++
++async function accessToken() {
++  const c = flipkartConfig();
++  if (token?.key === c.appId && token.expiresAt > Date.now()) return token.value;
++  const r = await requestJson('Flipkart login', `${BASE}/oauth-service/oauth/token?grant_type=client_credentials&scope=Seller_Api`, {
++    headers: { Authorization: `Basic ${Buffer.from(`${c.appId}:${c.appSecret}`).toString('base64')}` },
++  });
++  token = { key: c.appId, value: r!.data.access_token, expiresAt: Date.now() + (Number(r!.data.expires_in || 3600) - 300) * 1000 };
++  return token.value;
++}
++
++async function call(path: string, body: unknown) {
++  const r = await requestJson('Flipkart', `${BASE}/sellers${path}`, {
++    method: 'POST',
++    headers: { Authorization: `Bearer ${await accessToken()}`, 'Content-Type': 'application/json' },
++    body: JSON.stringify(body),
++  });
++  return r!.data;
++}
++
++type FlipkartItem = ChannelItem & { productId: string; mrp: number; location: string | null };
++
++function toItem(sku: string, d: any): FlipkartItem {
++  const wanted = flipkartConfig().locationId;
++  const locations: any[] = d.locations || [];
++  const location = wanted ? locations.find((l) => l.id === wanted) : locations.length === 1 ? locations[0] : null;
++  return {
++    id: sku,
++    sku,
++    price: Number(d.price?.selling_price ?? d.price?.flipkart_selling_price ?? 0),
++    compareAtPrice: null,
++    title: d.product_title || sku,
++    description: '',
++    status: d.listing_status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
++    vendor: '',
++    productType: '',
++    imageUrl: null,
++    available: location && d.fulfillment_profile !== 'FBF' ? Number(location.inventory ?? 0) : null,
++    productId: d.product_id,
++    mrp: Number(d.price?.mrp ?? 0),
++    location: location?.id ?? null,
++  };
++}
++
++async function details(skus: string[]): Promise<FlipkartItem[]> {
++  if (!skus.length) return [];
++  const data = await call('/listings/v3/details', { sku_ids: skus });
++  return Object.entries(data.available || {}).map(([sku, d]) => toItem(sku, d));
++}
++
++async function update(endpoint: 'price' | 'inventory', sku: string, body: unknown) {
++  const data = await call(`/listings/v3/update/${endpoint}`, { [sku]: body });
++  const result = data[sku];
++  if (!result || String(result.status).toLowerCase() === 'failure') {
++    throw new Error(`Flipkart rejected the change: ${result?.errors?.map((e: any) => e.description).join('; ') || 'no result'}`);
++  }
++}
++
++export const flipkartApi: ChannelApi = {
++  async findBySku(sku) {
++    return details([sku]);
++  },
++  async getItem(sku) {
++    return (await details([sku]))[0] || null;
++  },
++  /** Search returns up to 500 SKUs; details allows 10, so the cursor also tracks an offset. */
++  async list(cursor) {
++    const { page, offset } = cursor ? JSON.parse(cursor) : { page: null, offset: 0 };
++    const data = await call('/listings/v3/search', { filters: { listing_status: 'ACTIVE' }, page_id: page });
++    const skus: string[] = (data.listings || []).map((l: any) => l.sku_id);
++    const items = await details(skus.slice(offset, offset + 10));
++    const next =
++      offset + 10 < skus.length ? { page, offset: offset + 10 } : data.has_more ? { page: data.next_page_id, offset: 0 } : null;
++    return { items, nextCursor: next && JSON.stringify(next) };
++  },
++  async updatePrice(item, price) {
++    const { productId, mrp } = item as FlipkartItem;
++    // MRP is a legal figure printed on the pack: never change it automatically.
++    if (price > mrp) throw new Error(`price ${price} is above the Flipkart MRP ${mrp}`);
++    await update('price', item.sku, { product_id: productId, price: { mrp, selling_price: price, currency: 'INR' } });
++  },
++  async setAvailable(item, quantity) {
++    const { productId, location } = item as FlipkartItem;
++    await update('inventory', item.sku, { product_id: productId, locations: [{ id: location, inventory: quantity }] });
++  },
++};
+diff --git a/src/services/quicksync/http.ts b/src/services/quicksync/http.ts
+new file mode 100644
+index 0000000..f7c90b6
+--- /dev/null
++++ b/src/services/quicksync/http.ts
+@@ -0,0 +1,24 @@
++/** fetch with timeout, JSON parsing and retry on rate limiting. */
++export async function requestJson(
++  label: string,
++  url: string,
++  init: RequestInit = {},
++  allow404 = false
++): Promise<{ data: any; headers: Headers } | null> {
++  for (let attempt = 0; ; attempt++) {
++    const res = await fetch(url, { redirect: 'error', ...init, signal: AbortSignal.timeout(15_000) });
++    if (res.status === 429 && attempt < 3) {
++      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
++      continue;
++    }
++    if (res.status === 404 && allow404) return null;
++    const data: any = await res.json().catch(() => null);
++    if (!res.ok || data === null) {
++      const detail = data?.message || data?.errors?.[0]?.message || data?.errors?.[0]?.description || '';
++      throw new Error(`${label} API error: HTTP ${res.status} ${detail}`.trim());
++    }
++    return { data, headers: res.headers };
++  }
++}
++
++export const env = (name: string) => (process.env[name] || '').trim();
+diff --git a/src/services/quicksync/registry.ts b/src/services/quicksync/registry.ts
+new file mode 100644
+index 0000000..94e6860
+--- /dev/null
++++ b/src/services/quicksync/registry.ts
+@@ -0,0 +1,51 @@
++import type { ChannelApi, ChannelRules, Platform } from './channel';
++import { env } from './http';
++import { shopifyApi, shopifyConfig } from './shopify';
++import { wooApi, wooConfig } from './woocommerce';
++import { amazonApi, amazonConfig } from './amazon';
++import { flipkartApi, flipkartConfig } from './flipkart';
++
++export interface Channel {
++  label: string;
++  api: ChannelApi;
++  config(): { configured: boolean; account: string };
++  rules(): ChannelRules;
++}
++
++/** Unset rate: `fallback`. Invalid or zero: null, so prices are never sent by mistake. */
++export function priceRate(name: string, fallback: number | null): number | null {
++  const raw = env(name);
++  if (!raw) return fallback;
++  const n = Number(raw);
++  return Number.isFinite(n) && n > 0 ? n : null;
++}
++
++const cents = (n: number) => Math.round(n * 100) / 100;
++
++export const channels: Record<Platform, Channel> = {
++  shopify: {
++    label: 'Shopify',
++    api: shopifyApi,
++    config: () => ({ ...shopifyConfig(), account: shopifyConfig().domain }),
++    rules: () => ({ priceRate: priceRate('SHOPIFY_PRICE_RATE', 1), roundPrice: cents, compareAt: true, delayedWrites: false }),
++  },
++  woocommerce: {
++    label: 'WooCommerce',
++    api: wooApi,
++    config: wooConfig,
++    rules: () => ({ priceRate: priceRate('WOOCOMMERCE_PRICE_RATE', 1), roundPrice: cents, compareAt: true, delayedWrites: false }),
++  },
++  // Indian marketplaces: no default rate, so AMTA prices are never sent as rupees unconverted.
++  amazon: {
++    label: 'Amazon',
++    api: amazonApi,
++    config: amazonConfig,
++    rules: () => ({ priceRate: priceRate('AMAZON_PRICE_RATE', null), roundPrice: cents, compareAt: false, delayedWrites: true }),
++  },
++  flipkart: {
++    label: 'Flipkart',
++    api: flipkartApi,
++    config: flipkartConfig,
++    rules: () => ({ priceRate: priceRate('FLIPKART_PRICE_RATE', null), roundPrice: Math.round, compareAt: false, delayedWrites: true }),
++  },
++};
+diff --git a/src/services/quicksync/routes.ts b/src/services/quicksync/routes.ts
+index b95f7bb..fd8cc82 100644
+--- a/src/services/quicksync/routes.ts
++++ b/src/services/quicksync/routes.ts
+@@ -5,7 +5,8 @@ import { poolProxy, getActiveDatabaseInfo } from '../../db/index';
+ import { DatasheetService } from '../datasheet.service';
+ import type { Product } from '../../types';
+ import { QUICKSYNC_SCHEMA } from './schema';
+-import { shopifyApi, shopifyConfig } from './shopify';
++import type { Platform } from './channel';
++import { channels } from './registry';
+ import { pushProducts, importProducts, emptyResult, SyncResult, SyncStore } from './sync';
+ 
+ const BATCH = 5; // small enough to finish inside the 30s serverless limit
+@@ -21,24 +22,26 @@ function ensureSchema() {
+   return schemaReady;
+ }
+ 
+-async function connectionId(): Promise<string> {
+-  const { domain } = shopifyConfig();
+-  const id = `shopify:${domain}`;
++async function connectionId(platform: Platform): Promise<string> {
++  const { account } = channels[platform].config();
++  const id = `${platform}:${account}`;
+   await query(
+-    `INSERT INTO qs_connections(id, platform, display_name) VALUES($1, 'shopify', $2) ON CONFLICT (id) DO NOTHING`,
+-    [id, domain]
++    `INSERT INTO qs_connections(id, platform, display_name) VALUES($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
++    [id, platform, account]
+   );
+   return id;
+ }
+ 
++const isPlatform = (v: string): v is Platform => Object.prototype.hasOwnProperty.call(channels, v);
++
+ function makeStore(connection: string): SyncStore {
+   return {
+     async getMapping(productId) {
+       const r = await query(
+-        'SELECT external_id, last_quantity FROM qs_entity_mappings WHERE connection_id=$1 AND internal_id=$2',
++        'SELECT external_id, last_quantity, updated_at FROM qs_entity_mappings WHERE connection_id=$1 AND internal_id=$2',
+         [connection, productId]
+       );
+-      return r.rows[0] ? { externalId: r.rows[0].external_id, lastQuantity: r.rows[0].last_quantity } : null;
++      return r.rows[0] ? { externalId: r.rows[0].external_id, lastQuantity: r.rows[0].last_quantity, updatedAt: new Date(r.rows[0].updated_at) } : null;
+     },
+     async saveMapping(productId, externalId, lastQuantity) {
+       await query(
+@@ -85,8 +88,15 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
+   const router = express.Router();
+ 
+   router.get('/status', (_req, res) => {
+-    const c = shopifyConfig();
+-    res.json({ shopify: { configured: c.configured, domain: c.configured ? c.domain : null } });
++    res.json(
++      Object.entries(channels).map(([platform, c]) => ({
++        platform,
++        label: c.label,
++        configured: c.config().configured,
++        canCreate: Boolean(c.api.createProduct),
++        pricesEnabled: c.rules().priceRate !== null,
++      }))
++    );
+   });
+ 
+   router.use(async (_req, res, next) => {
+@@ -106,28 +116,32 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
+   });
+ 
+   /** Runs one batch. The client repeats with `next` until it is null. */
+-  router.post('/shopify/sync', async (req: any, res) => {
++  router.post('/:platform/sync', async (req: any, res) => {
++    const platform = req.params.platform;
++    if (!isPlatform(platform)) return res.status(404).json({ message: 'Unknown platform' });
++    const channel = channels[platform];
+     const { direction, cursor, dryRun = true } = req.body || {};
+     if (direction !== 'push' && direction !== 'import') {
+       return res.status(400).json({ message: 'direction must be "push" or "import"' });
+     }
+-    if (!shopifyConfig().configured) {
+-      return res.status(409).json({ message: 'Shopify credentials are not configured on the server.' });
++    if (!channel.config().configured) {
++      return res.status(409).json({ message: `${channel.label} credentials are not configured on the server.` });
+     }
+     try {
+-      const store = makeStore(await connectionId());
++      const store = makeStore(await connectionId(platform));
+       const products = await loadProducts();
+       let result: SyncResult = emptyResult();
+       let next: string | null = null;
+ 
+       if (direction === 'push') {
+         const offset = Math.max(0, Number(cursor) || 0);
+-        result = await pushProducts(products.slice(offset, offset + BATCH), products, shopifyApi, store, dryRun !== false);
++        result = await pushProducts(products.slice(offset, offset + BATCH), products, channel.api, channel.rules(), store, dryRun !== false);
+         if (offset + BATCH < products.length) next = String(offset + BATCH);
+       } else {
+-        const page = await shopifyApi.listVariants(typeof cursor === 'string' ? cursor : undefined);
++        const page = await channel.api.list(typeof cursor === 'string' ? cursor : undefined);
+         result = await importProducts(
+           page.items,
++          { label: channel.label, priceRate: channel.rules().priceRate },
+           products,
+           async (data) => {
+             const created = (await DatasheetService.createRecordAsync('products', data)) as Product;
+@@ -144,9 +158,10 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
+       if (dryRun === false) {
+         await query(
+           `INSERT INTO qs_sync_jobs(id, platform, direction, status, processed_items, failed_items, error_summary, requested_by)
+-           VALUES($1,'shopify',$2,$3,$4,$5,$6,$7)`,
++           VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+           [
+             crypto.randomUUID(),
++            platform,
+             direction,
+             result.failed ? (result.processed ? 'partial' : 'failed') : 'succeeded',
+             result.processed,
+@@ -181,9 +196,11 @@ export function createQuickSyncRouter(onCatalogChange: (action: 'created' | 'sto
+       if (!conflict) return res.status(404).json({ message: 'Open conflict not found' });
+ 
+       // Read Shopify again: the number stored with the conflict may be out of date.
++      const platform = String(conflict.connection_id).split(':')[0];
++      if (!isPlatform(platform)) return res.status(409).json({ message: 'Unknown platform' });
+       const mapping = await makeStore(conflict.connection_id).getMapping(conflict.internal_id);
+-      const live = mapping ? (await shopifyApi.getVariant(mapping.externalId))?.available : null;
+-      if (live == null) return res.status(409).json({ message: 'Could not read current Shopify stock' });
++      const live = mapping ? (await channels[platform].api.getItem(mapping.externalId))?.available : null;
++      if (live == null) return res.status(409).json({ message: 'Could not read current channel stock' });
+ 
+       if (resolution === 'accept_external') {
+         await DatasheetService.syncProductsFromPostgreSQLIfNeeded(0, true);
+diff --git a/src/services/quicksync/shopify.ts b/src/services/quicksync/shopify.ts
+index 87dea42..2fa515c 100644
+--- a/src/services/quicksync/shopify.ts
++++ b/src/services/quicksync/shopify.ts
+@@ -1,45 +1,12 @@
+ /** Minimal Shopify Admin GraphQL client for QuickSync. Server-side only. */
+ import crypto from 'crypto';
++import type { ChannelApi, ChannelItem } from './channel';
+ 
+ const API_VERSION = () => process.env.SHOPIFY_API_VERSION || '2026-10';
+ 
+-export interface ShopifyVariant {
+-  id: string;
+-  sku: string;
+-  price: number;
+-  compareAtPrice: number | null;
++export interface ShopifyVariant extends ChannelItem {
+   productId: string;
+-  title: string;
+-  description: string;
+-  status: string;
+-  vendor: string;
+-  productType: string;
+-  imageUrl: string | null;
+   inventoryItemId: string;
+-  /** null when the item is not stocked at the sync location */
+-  available: number | null;
+-}
+-
+-export interface NewShopifyProduct {
+-  handle: string;
+-  title: string;
+-  description: string;
+-  vendor: string;
+-  productType: string;
+-  sku: string;
+-  price: number;
+-  compareAtPrice: number | null;
+-  quantity: number;
+-  imageUrls: string[];
+-}
+-
+-export interface ShopifyApi {
+-  findBySku(sku: string): Promise<ShopifyVariant[]>;
+-  getVariant(id: string): Promise<ShopifyVariant | null>;
+-  listVariants(cursor?: string): Promise<{ items: ShopifyVariant[]; nextCursor: string | null }>;
+-  createProduct(p: NewShopifyProduct): Promise<{ variantId: string }>;
+-  updatePrice(v: ShopifyVariant, price: number, compareAtPrice: number | null): Promise<void>;
+-  setAvailable(v: ShopifyVariant, quantity: number, expected: number): Promise<void>;
+ }
+ 
+ export function shopifyConfig() {
+@@ -149,7 +116,7 @@ function toVariant(n: any): ShopifyVariant {
+   };
+ }
+ 
+-export const shopifyApi: ShopifyApi = {
++export const shopifyApi: ChannelApi = {
+   async findBySku(sku) {
+     const escaped = sku.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+     const data = await gql(
+@@ -159,7 +126,7 @@ export const shopifyApi: ShopifyApi = {
+     return data.productVariants.nodes.map(toVariant).filter((v: ShopifyVariant) => v.sku === sku);
+   },
+ 
+-  async getVariant(id) {
++  async getItem(id) {
+     const data = await gql(
+       `query($id: ID!, $locationId: ID!) { productVariant(id: $id) { ${VARIANT_FIELDS} } }`,
+       { id, locationId: await locationId() }
+@@ -167,7 +134,7 @@ export const shopifyApi: ShopifyApi = {
+     return data.productVariant ? toVariant(data.productVariant) : null;
+   },
+ 
+-  async listVariants(cursor) {
++  async list(cursor) {
+     const data = await gql(
+       `query($after: String, $locationId: ID!) { productVariants(first: 20, after: $after) {
+          nodes { ${VARIANT_FIELDS} } pageInfo { hasNextPage endCursor } } }`,
+@@ -206,10 +173,11 @@ export const shopifyApi: ShopifyApi = {
+       }
+     );
+     assertNoUserErrors(data.productSet.userErrors);
+-    return { variantId: data.productSet.product.variants.nodes[0].id };
++    return { id: data.productSet.product.variants.nodes[0].id };
+   },
+ 
+-  async updatePrice(v, price, compareAtPrice) {
++  async updatePrice(item, price, compareAtPrice) {
++    const v = item as ShopifyVariant;
+     const data = await gql(
+       `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+          productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { message } } }`,
+@@ -218,7 +186,8 @@ export const shopifyApi: ShopifyApi = {
+     assertNoUserErrors(data.productVariantsBulkUpdate.userErrors);
+   },
+ 
+-  async setAvailable(v, quantity, expected) {
++  async setAvailable(item, quantity, expected) {
++    const v = item as ShopifyVariant;
+     const data = await gql(
+       `mutation($input: InventorySetQuantitiesInput!, $key: String!) {
+          inventorySetQuantities(input: $input) @idempotent(key: $key) { userErrors { message } } }`,
+diff --git a/src/services/quicksync/sync.test.ts b/src/services/quicksync/sync.test.ts
+index 2ad2d17..1ca26ef 100644
+--- a/src/services/quicksync/sync.test.ts
++++ b/src/services/quicksync/sync.test.ts
+@@ -1,22 +1,25 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { pushProducts, importProducts, sellingPrice, Mapping, SyncStore } from './sync';
+-import type { ShopifyApi, ShopifyVariant } from './shopify';
++import type { ChannelApi, ChannelItem, ChannelRules } from './channel';
++import { priceRate } from './registry';
+ import type { Product } from '../../types';
+ 
++const rules: ChannelRules = { priceRate: 1, roundPrice: (n) => Math.round(n * 100) / 100, compareAt: true, delayedWrites: false };
++
+ const product = (over: Partial<Product> = {}) =>
+   ({ id: 'p1', name: 'Mug', sku: 'MUG-1', price: 20, discount: 0, stock: 10, images: [], ...over }) as Product;
+ 
+-const variant = (over: Partial<ShopifyVariant> = {}) =>
+-  ({ id: 'v1', sku: 'MUG-1', price: 20, compareAtPrice: null, available: 10, status: 'ACTIVE', title: 'Mug', ...over }) as ShopifyVariant;
++const variant = (over: Partial<ChannelItem> = {}) =>
++  ({ id: 'v1', sku: 'MUG-1', price: 20, compareAtPrice: null, available: 10, status: 'ACTIVE', title: 'Mug', ...over }) as ChannelItem;
+ 
+-function harness(existing: ShopifyVariant | null, mapping: Mapping | null = null) {
++function harness(existing: ChannelItem | null, mapping: Mapping | null = null) {
+   const calls: string[] = [];
+-  const api: ShopifyApi = {
++  const api: ChannelApi = {
+     findBySku: async () => (existing ? [existing] : []),
+-    getVariant: async () => existing,
+-    listVariants: async () => ({ items: [], nextCursor: null }),
+-    createProduct: async () => { calls.push('create'); return { variantId: 'v1' }; },
++    getItem: async () => existing,
++    list: async () => ({ items: [], nextCursor: null }),
++    createProduct: async () => { calls.push('create'); return { id: 'v1' }; },
+     updatePrice: async () => { calls.push('price'); },
+     setAvailable: async (_v, q, expected) => { calls.push(`stock:${expected}->${q}`); },
+   };
+@@ -30,7 +33,7 @@ function harness(existing: ShopifyVariant | null, mapping: Mapping | null = null
+ }
+ 
+ const push = (h: ReturnType<typeof harness>, p = product(), dryRun = false) =>
+-  pushProducts([p], [p], h.api, h.store, dryRun);
++  pushProducts([p], [p], h.api, rules, h.store, dryRun);
+ 
+ test('discount becomes selling price plus compare-at price', () => {
+   assert.deepEqual(sellingPrice({ price: 100, discount: 15 }), { price: 85, compareAtPrice: 100 });
+@@ -70,7 +73,7 @@ test('dry run writes nothing', async () => {
+ test('duplicate AMTA SKUs are refused', async () => {
+   const h = harness(null);
+   const all = [product(), product({ id: 'p2' })];
+-  const r = await pushProducts(all, all, h.api, h.store, false);
++  const r = await pushProducts(all, all, h.api, rules, h.store, false);
+   assert.equal(r.failed, 2);
+   assert.deepEqual(h.calls, []);
+ });
+@@ -80,6 +83,7 @@ test('import creates only unknown SKUs', async () => {
+   const created: string[] = [];
+   await importProducts(
+     [variant(), variant({ id: 'v2', sku: 'NEW-1' })],
++    { label: 'Shopify', priceRate: 1 },
+     [product()],
+     async (d) => { created.push(d.sku); return { ...d, id: 'p9' } as Product; },
+     h.store,
+@@ -87,3 +91,34 @@ test('import creates only unknown SKUs', async () => {
+   );
+   assert.deepEqual(created, ['NEW-1']);
+ });
++
++test('marketplace without a price rate never sends prices', async () => {
++  const h = harness(variant({ price: 999 }), { externalId: 'v1', lastQuantity: 10 });
++  await pushProducts([product()], [product()], h.api, { ...rules, priceRate: null }, h.store, false);
++  assert.ok(!h.calls.includes('price'));
++});
++
++test('price rate converts currency', async () => {
++  const h = harness(variant({ price: 20 }), { externalId: 'v1', lastQuantity: 10 });
++  const r = await pushProducts([product()], [product()], h.api, { ...rules, priceRate: 80 }, h.store, false);
++  assert.ok(r.changes.includes('MUG-1: price 20 -> 1600'));
++});
++
++test('unlisted SKU is skipped where listings cannot be created', async () => {
++  const h = harness(null);
++  delete h.api.createProduct;
++  const r = await push(h);
++  assert.equal(r.failed, 0);
++  assert.deepEqual(h.calls, []);
++});
++
++test('delayed channel does not raise a conflict right after a write', async () => {
++  const h = harness(variant({ available: 10 }), { externalId: 'v1', lastQuantity: 7, updatedAt: new Date() });
++  await pushProducts([product({ stock: 7 })], [product()], h.api, { ...rules, delayedWrites: true }, h.store, false);
++  assert.deepEqual(h.calls, []);
++});
++
++test('a bad price rate disables prices', () => {
++  process.env.TEST_RATE = 'abc';
++  assert.equal(priceRate('TEST_RATE', 1), null);
++});
+diff --git a/src/services/quicksync/sync.ts b/src/services/quicksync/sync.ts
+index 523096c..ff3f2b6 100644
+--- a/src/services/quicksync/sync.ts
++++ b/src/services/quicksync/sync.ts
+@@ -1,14 +1,14 @@
+ /**
+  * Sync rules:
+  *  - AMTA is the master for price and stock.
+- *  - Shopify stock is overwritten only if it still equals the quantity QuickSync last saw.
+- *    Otherwise (a Shopify sale or manual edit) a conflict is recorded for an admin.
++ *  - A channel's stock is overwritten only if it still equals the quantity QuickSync last saw.
++ *    Otherwise (a sale or manual edit on the channel) a conflict is recorded for an admin.
+  *  - Import only creates products whose SKU does not exist in AMTA; it never overwrites.
+  */
+ import type { Product } from '../../types';
+-import type { ShopifyApi, ShopifyVariant } from './shopify';
++import type { ChannelApi, ChannelItem, ChannelRules } from './channel';
+ 
+-export interface Mapping { externalId: string; lastQuantity: number | null }
++export interface Mapping { externalId: string; lastQuantity: number | null; updatedAt?: Date }
+ 
+ export interface SyncStore {
+   getMapping(productId: string): Promise<Mapping | null>;
+@@ -48,7 +48,8 @@ const skuCounts = (products: Product[]) => {
+ export async function pushProducts(
+   batch: Product[],
+   allProducts: Product[],
+-  api: ShopifyApi,
++  api: ChannelApi,
++  rules: ChannelRules,
+   store: SyncStore,
+   dryRun: boolean
+ ): Promise<SyncResult> {
+@@ -61,18 +62,27 @@ export async function pushProducts(
+       if (!sku) throw new Error('product has no SKU');
+       if ((counts.get(sku) || 0) > 1) throw new Error(`SKU ${sku} is used by more than one AMTA product`);
+ 
+-      const { price, compareAtPrice } = sellingPrice(p);
++      const own = sellingPrice(p);
++      const rate = rules.priceRate;
++      const price = rate === null ? null : rules.roundPrice(own.price * rate);
++      const compareAtPrice =
++        rules.compareAt && rate !== null && own.compareAtPrice !== null ? rules.roundPrice(own.compareAtPrice * rate) : null;
+       const quantity = Math.max(0, Math.round(Number(p.stock) || 0));
+       const mapping = await store.getMapping(p.id);
+ 
+-      let variant: ShopifyVariant | null = mapping ? await api.getVariant(mapping.externalId) : null;
++      let variant: ChannelItem | null = mapping ? await api.getItem(mapping.externalId) : null;
+       if (!variant) {
+         const matches = await api.findBySku(sku);
+-        if (matches.length > 1) throw new Error(`SKU ${sku} matches several Shopify variants`);
++        if (matches.length > 1) throw new Error(`SKU ${sku} matches several listings`);
+         variant = matches[0] || null;
+       }
+ 
+       if (!variant) {
++        if (!api.createProduct) {
++          result.changes.push(`${sku}: skipped, not listed yet (create it in the seller portal)`);
++          continue;
++        }
++        if (price === null) throw new Error('price rate is not configured');
+         result.changes.push(`${sku}: create draft product (price ${price}, stock ${quantity})`);
+         if (!dryRun) {
+           const created = await api.createProduct({
+@@ -87,18 +97,22 @@ export async function pushProducts(
+             quantity,
+             imageUrls: (p.images || []).filter((u) => u.startsWith('https://')).slice(0, 5),
+           });
+-          await store.saveMapping(p.id, created.variantId, quantity);
++          await store.saveMapping(p.id, created.id, quantity);
+         }
+         result.processed++;
+         continue;
+       }
+ 
+-      if (money(variant.price) !== price || (variant.compareAtPrice ?? null) !== compareAtPrice) {
++      if (price === null) {
++        result.changes.push(`${sku}: price not sent (no price rate configured)`);
++      } else if (money(variant.price) !== price || (rules.compareAt && variant.compareAtPrice !== compareAtPrice)) {
+         result.changes.push(`${sku}: price ${variant.price} -> ${price}`);
+         if (!dryRun) await api.updatePrice(variant, price, compareAtPrice);
+       }
+ 
+-      if (variant.available === null) throw new Error(`SKU ${sku} is not stocked at the sync location`);
++      if (variant.available === null) {
++        throw new Error(`SKU ${sku}: stock is not managed by you at the sync location, so it was not changed`);
++      }
+       const baseline = mapping?.externalId === variant.id ? mapping.lastQuantity : null;
+ 
+       if (variant.available === quantity) {
+@@ -112,8 +126,11 @@ export async function pushProducts(
+           await api.setAvailable(variant, quantity, variant.available);
+           await store.saveMapping(p.id, variant.id, quantity);
+         }
++      } else if (rules.delayedWrites && mapping?.updatedAt && Date.now() - mapping.updatedAt.getTime() < 30 * 60_000) {
++        // Could be our own write still processing. Do nothing now; a real difference shows up later.
++        result.changes.push(`${sku}: stock not checked, recently synced (retry after 30 minutes)`);
+       } else {
+-        result.changes.push(`${sku}: CONFLICT stock AMTA ${quantity} vs Shopify ${variant.available}`);
++        result.changes.push(`${sku}: CONFLICT stock AMTA ${quantity} vs channel ${variant.available}`);
+         if (!dryRun) {
+           await store.saveMapping(p.id, variant.id, baseline);
+           await store.openConflict(p.id, sku, quantity, variant.available);
+@@ -129,7 +146,8 @@ export async function pushProducts(
+ }
+ 
+ export async function importProducts(
+-  variants: ShopifyVariant[],
++  items: ChannelItem[],
++  channel: { label: string; priceRate: number | null },
+   allProducts: Product[],
+   create: (product: Omit<Product, 'id' | 'createdAt'>) => Promise<Product>,
+   store: SyncStore,
+@@ -138,18 +156,22 @@ export async function importProducts(
+   const result = emptyResult();
+   const known = new Set(skuCounts(allProducts).keys());
+ 
+-  for (const v of variants) {
++  const { label, priceRate } = channel;
++  if (priceRate === null) throw new Error(`Set the ${label} price rate before importing, so prices convert correctly`);
++
++  for (const v of items) {
+     if (!v.sku || known.has(v.sku) || v.status !== 'ACTIVE') continue;
+     known.add(v.sku);
+     try {
+       const stock = Math.max(0, v.available ?? 0);
+-      result.changes.push(`${v.sku}: import "${v.title}" from Shopify (price ${v.price}, stock ${stock})`);
++      const price = money(v.price / priceRate);
++      result.changes.push(`${v.sku}: import "${v.title}" from ${label} (price ${price}, stock ${stock})`);
+       if (!dryRun) {
+         const created = await create({
+           name: v.title,
+-          description: v.description || 'Imported from Shopify.',
++          description: v.description || `Imported from ${label}.`,
+           images: v.imageUrl ? [v.imageUrl] : [],
+-          price: v.price,
++          price,
+           discount: 0,
+           category: v.productType || 'Imported',
+           brand: v.vendor || 'Unbranded',
+@@ -157,7 +179,7 @@ export async function importProducts(
+           stock,
+           rating: 0,
+           reviewsCount: 0,
+-          tags: ['shopify'],
++          tags: [label.toLowerCase()],
+           specifications: {},
+           variants: [],
+           shippingInfo: { weight: 0, dimensions: '', estimatedDays: '', returnPolicy: '', cost: 0 },
+diff --git a/src/services/quicksync/woocommerce.ts b/src/services/quicksync/woocommerce.ts
+new file mode 100644
+index 0000000..521dd53
+--- /dev/null
++++ b/src/services/quicksync/woocommerce.ts
+@@ -0,0 +1,89 @@
++/** WooCommerce REST API v3. Item id is "<productId>" or "<parentId>:<variationId>". */
++import type { ChannelApi, ChannelItem } from './channel';
++import { requestJson, env } from './http';
++
++export function wooConfig() {
++  const url = env('WOOCOMMERCE_URL').replace(/\/+$/, '');
++  const key = env('WOOCOMMERCE_CONSUMER_KEY');
++  const secret = env('WOOCOMMERCE_CONSUMER_SECRET');
++  return { url, key, secret, configured: /^https:\/\//.test(url) && Boolean(key && secret), account: url };
++}
++
++async function woo(path: string, method = 'GET', body?: unknown, allow404 = false) {
++  const c = wooConfig();
++  return requestJson('WooCommerce', `${c.url}/wp-json/wc/v3${path}`, {
++    method,
++    headers: {
++      Authorization: `Basic ${Buffer.from(`${c.key}:${c.secret}`).toString('base64')}`,
++      'Content-Type': 'application/json',
++    },
++    body: body ? JSON.stringify(body) : undefined,
++  }, allow404);
++}
++
++const path = (id: string) => {
++  const [product, variation] = id.split(':').map(encodeURIComponent);
++  return variation ? `/products/${product}/variations/${variation}` : `/products/${product}`;
++};
++
++function toItem(p: any): ChannelItem {
++  const regular = Number(p.regular_price || p.price || 0);
++  const sale = p.sale_price ? Number(p.sale_price) : null;
++  return {
++    id: p.type === 'variation' && p.parent_id ? `${p.parent_id}:${p.id}` : String(p.id),
++    sku: String(p.sku || '').trim(),
++    price: sale ?? regular,
++    compareAtPrice: sale === null ? null : regular,
++    title: p.name || '',
++    description: String(p.description || '').replace(/<[^>]+>/g, '').trim(),
++    status: p.status === 'publish' && p.type !== 'variable' ? 'ACTIVE' : 'INACTIVE',
++    vendor: '',
++    productType: p.categories?.[0]?.name || '',
++    imageUrl: p.images?.[0]?.src || p.image?.src || null,
++    available: p.manage_stock === true ? Number(p.stock_quantity ?? 0) : null,
++  };
++}
++
++export const wooApi: ChannelApi = {
++  async findBySku(sku) {
++    const r = await woo(`/products?sku=${encodeURIComponent(sku)}`);
++    return r!.data.map(toItem).filter((i: ChannelItem) => i.sku === sku);
++  },
++  async getItem(id) {
++    const r = await woo(path(id), 'GET', undefined, true);
++    if (!r) return null;
++    const item = toItem(r.data);
++    return { ...item, id };
++  },
++  async list(cursor) {
++    const page = Math.max(1, Number(cursor) || 1);
++    const r = await woo(`/products?per_page=20&page=${page}&orderby=id&order=asc`);
++    const pages = Number(r!.headers.get('x-wp-totalpages') || 1);
++    return { items: r!.data.map(toItem), nextCursor: page < pages ? String(page + 1) : null };
++  },
++  async createProduct(p) {
++    const r = await woo('/products', 'POST', {
++      name: p.title,
++      type: 'simple',
++      status: 'draft',
++      sku: p.sku,
++      description: p.description.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
++      regular_price: String(p.compareAtPrice ?? p.price),
++      sale_price: p.compareAtPrice === null ? '' : String(p.price),
++      manage_stock: true,
++      stock_quantity: p.quantity,
++      images: p.imageUrls.map((src) => ({ src })),
++    });
++    return { id: String(r!.data.id) };
++  },
++  async updatePrice(item, price, compareAtPrice) {
++    await woo(path(item.id), 'PUT', {
++      regular_price: String(compareAtPrice ?? price),
++      sale_price: compareAtPrice === null ? '' : String(price),
++    });
++  },
++  async setAvailable(item, quantity) {
++    // No compare-and-swap in WooCommerce: the caller reads just before writing.
++    await woo(path(item.id), 'PUT', { stock_quantity: quantity });
++  },
++};
+-- 
+2.43.0
+
